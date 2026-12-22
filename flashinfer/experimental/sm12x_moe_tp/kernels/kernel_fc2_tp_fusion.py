@@ -26,7 +26,7 @@ from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.sm12x_blockscaled_layout 
     Sm120SfConfigNvfp4,
     compute_padded_offset,
 )
-from .moe_tp_comm import CuteDslSm120PcieTpComm, add_completion
+from .moe_tp_comm import CuteDslSm120PcieTpComm, TpCollective, add_completion
 from ....fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize import (
     mma,
     make_args as make_fc2_args,
@@ -285,7 +285,7 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
         power_two_layout,
         world_size=4,
         *,
-        collective,
+        collective: TpCollective,
     ):
         self.collective = collective
         self.cfg, self.grid_x = cfg, grid_x

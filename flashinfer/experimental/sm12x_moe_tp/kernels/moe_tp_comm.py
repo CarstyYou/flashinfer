@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed BF16 PCIe IPC communication helpers."""
 
+import enum
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import dsl_user_op
@@ -115,6 +117,14 @@ def add_completion(pointer, *, loc=None, ip=None):
     )
 
 
+IPC_BAR_ID = 4
+
+
+class TpCollective(enum.Enum):
+    ALL_REDUCE = enum.auto()
+    REDUCE_SCATTER = enum.auto()
+
+
 class CuteDslSm120PcieTpComm:
     def __init__(
         self,
@@ -123,19 +133,22 @@ class CuteDslSm120PcieTpComm:
         power_two_layout,
         world_size=4,
         *,
-        collective,
+        collective: TpCollective,
         num_warps=1,
     ):
         assert type(world_size) is int and world_size in (2, 4)
-        if collective not in ("all_reduce", "reduce_scatter"):
-            raise ValueError("collective must be all_reduce or reduce_scatter")
+        if not isinstance(collective, TpCollective):
+            raise ValueError("collective must be a TpCollective")
         self.collective = collective
-        self.do_gather = collective == "all_reduce"
-        self.check_push_credit = collective == "reduce_scatter"
+        self.do_gather = collective is TpCollective.ALL_REDUCE
+        self.check_push_credit = collective is TpCollective.REDUCE_SCATTER
         self.world_size = world_size
+        self.one_shot_ar = world_size == 2 and collective is TpCollective.ALL_REDUCE
+        self.one_shot_rs = world_size == 2 and collective is TpCollective.REDUCE_SCATTER
         assert grid_x > 0 and release_columns > 0 and release_columns % 128 == 0
         assert num_warps > 0 and num_warps & (num_warps - 1) == 0
         self.num_warps = num_warps
+        self.ipc_threads = num_warps * 32
         self.grid_x = grid_x
         self.release_packs = release_columns // 8
         assert self.release_packs & (self.release_packs - 1) == 0
@@ -149,6 +162,9 @@ class CuteDslSm120PcieTpComm:
             i32(cute.size(shared, mode=[0])),
             i32(cute.size(shared, mode=[1]) >> 3),
         )
+        if cutlass.const_expr(self.one_shot_ar):
+            num_bands = ceil_div(row_packs, i32(self.release_packs))
+            return (rows, row_packs, num_bands)
         owner_rows = ceil_div(rows, i32(self.world_size))
         valid_rows = max(i32(0), min(owner_rows, rows - rank * owner_rows))
         last_band = ceil_div(row_packs, i32(self.release_packs)) - i32(1)
@@ -181,6 +197,262 @@ class CuteDslSm120PcieTpComm:
             owner,
             owner_base,
         )
+
+    @cute.jit
+    def _wait_band_ready(self, ready, band, call_epoch, ipc_tid):
+        if ipc_tid == cutlass.Int32(0):
+            while (
+                cute.arch.load(
+                    ready.iterator + band,
+                    cutlass.Int32,
+                    sem="relaxed",
+                    scope="gpu",
+                )
+                != call_epoch
+            ):
+                pass
+            _ = cute.arch.load(
+                ready.iterator + band,
+                cutlass.Int32,
+                sem="acquire",
+                scope="gpu",
+            )
+        if cutlass.const_expr(self.num_warps > 1):
+            cute.arch.barrier(barrier_id=IPC_BAR_ID, number_of_threads=self.ipc_threads)
+        else:
+            cute.arch.sync_warp()
+
+    @cute.jit
+    def _row_col_in_band(self, local_idx, band_cols, full_band):
+        i32 = cutlass.Int32
+        row, col_p = i32(0), i32(0)
+        if full_band:
+            row = local_idx >> i32(self.release_shift)
+            col_p = local_idx & i32(self.release_packs - 1)
+        else:
+            row = local_idx // band_cols
+            col_p = local_idx - row * band_cols
+        return row, col_p
+
+    @cute.jit
+    def _band_byte_ofs(
+        self, local_idx, col_pack_begin, band_cols, full_band, row_packs64
+    ):
+        i64 = cutlass.Int64
+        row, col_p = self._row_col_in_band(local_idx, band_cols, full_band)
+        phys = row.to(i64) * row_packs64 + (col_pack_begin + col_p).to(i64)
+        return phys * i64(16)
+
+    @cute.jit
+    def _run_one_shot_ar(
+        self, routed, shared, output, peers, ready, epoch, rank_stride, rank, params
+    ):
+        i32, i64 = cutlass.Int32, cutlass.Int64
+        rows, row_packs, num_bands = params
+        bidx, _, _ = cute.arch.block_idx()
+        local_warp = cute.arch.warp_idx() & i32(self.num_warps - 1)
+        ipc_tid = local_warp * i32(32) + cute.arch.lane_idx()
+
+        max_band_packs = rows * min(row_packs, i32(self.release_packs))
+        eff_ctas = min(
+            i32(self.grid_x), ceil_div(max_band_packs, i32(self.ipc_threads))
+        )
+        if bidx < eff_ctas:
+            peer = rank ^ i32(1)
+            call_epoch = epoch[0]
+            stage = i64(epoch[3] & i32(1)) * i64(2) * rank_stride
+            routed_base = routed.iterator.toint().to(i64)
+            shared_base = shared.iterator.toint().to(i64)
+            out_base = output.iterator.toint().to(i64)
+            peer_write_base = peers[peer].to(i64) + (
+                stage + rank.to(i64) * rank_stride
+            ) * i64(16)
+            local_poll_base = peers[rank].to(i64) + (
+                stage + peer.to(i64) * rank_stride
+            ) * i64(16)
+            tid = bidx * i32(self.ipc_threads) + ipc_tid
+            stride = eff_ctas * i32(self.ipc_threads)
+            row_packs64 = row_packs.to(i64)
+
+            for band in cutlass.range(0, num_bands):
+                self._wait_band_ready(ready, band, call_epoch, ipc_tid)
+                col_pack_begin = band * i32(self.release_packs)
+                band_cols = min(i32(self.release_packs), row_packs - col_pack_begin)
+                band_packs = rows * band_cols
+                full_band = band_cols == i32(self.release_packs)
+                for local_idx in cutlass.range(tid, band_packs, stride):
+                    byte_ofs = self._band_byte_ofs(
+                        local_idx, col_pack_begin, band_cols, full_band, row_packs64
+                    )
+                    a0, a1, a2, a3 = gmem_to_rmem(routed_base + byte_ofs)
+                    b0, b1, b2, b3 = gmem_to_rmem(shared_base + byte_ofs)
+                    l0 = add_bf16x2(a0, b0)
+                    l1 = add_bf16x2(a1, b1)
+                    l2 = add_bf16x2(a2, b2)
+                    l3 = add_bf16x2(a3, b3)
+                    rmem_to_gmem(
+                        peer_write_base + byte_ofs,
+                        encode_zero(l0),
+                        encode_zero(l1),
+                        encode_zero(l2),
+                        encode_zero(l3),
+                        volatile=True,
+                    )
+                    poll_addr = local_poll_base + byte_ofs
+                    p0, p1, p2, p3 = gmem_to_rmem(poll_addr)
+                    while has_zero(p0, p1, p2, p3):
+                        p0, p1, p2, p3 = gmem_to_rmem(poll_addr)
+                    rmem_to_gmem(
+                        out_base + byte_ofs,
+                        add_bf16x2(l0, p0),
+                        add_bf16x2(l1, p1),
+                        add_bf16x2(l2, p2),
+                        add_bf16x2(l3, p3),
+                        volatile=False,
+                    )
+                    rmem_to_gmem(
+                        poll_addr, i32(0), i32(0), i32(0), i32(0), volatile=True
+                    )
+
+    @cute.jit
+    def _run_one_shot_rs(
+        self, routed, shared, output, peers, ready, epoch, rank_stride, rank
+    ):
+        i32, i64 = cutlass.Int32, cutlass.Int64
+        rows = i32(cute.size(shared, mode=[0]))
+        row_packs = i32(cute.size(shared, mode=[1]) >> 3)
+        num_bands = ceil_div(row_packs, i32(self.release_packs))
+        owner_rows = ceil_div(rows, i32(2))
+        own_row_begin = rank * owner_rows
+        own_rows = max(i32(0), min(owner_rows, rows - own_row_begin))
+        peer = rank ^ i32(1)
+        peer_row_begin = peer * owner_rows
+        peer_rows = max(i32(0), min(owner_rows, rows - peer_row_begin))
+
+        bidx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.num_warps > 1):
+            local_warp = cute.arch.warp_idx() & i32(self.num_warps - 1)
+            ipc_tid = local_warp * i32(32) + cute.arch.lane_idx()
+        else:
+            ipc_tid = cute.arch.lane_idx()
+
+        max_band_packs = owner_rows * min(row_packs, i32(self.release_packs))
+        eff_ctas = min(
+            i32(self.grid_x), ceil_div(max_band_packs, i32(self.ipc_threads))
+        )
+        if bidx < eff_ctas:
+            call_epoch = epoch[0]
+            stage = i64(epoch[3] & i32(1)) * i64(2) * rank_stride
+            routed_base = routed.iterator.toint().to(i64)
+            shared_base = shared.iterator.toint().to(i64)
+            out_base = output.iterator.toint().to(i64)
+            peer_write_base = peers[peer].to(i64) + (
+                stage + rank.to(i64) * rank_stride
+            ) * i64(16)
+            local_poll_base = peers[rank].to(i64) + (
+                stage + peer.to(i64) * rank_stride
+            ) * i64(16)
+            tid = bidx * i32(self.ipc_threads) + ipc_tid
+            stride = eff_ctas * i32(self.ipc_threads)
+            row_packs64 = row_packs.to(i64)
+            own_row_begin64 = own_row_begin.to(i64)
+            peer_row_begin64 = peer_row_begin.to(i64)
+
+            for band in cutlass.range(0, num_bands):
+                self._wait_band_ready(ready, band, call_epoch, ipc_tid)
+                col_pack_begin = band * i32(self.release_packs)
+                band_cols = min(i32(self.release_packs), row_packs - col_pack_begin)
+                full_band = band_cols == i32(self.release_packs)
+                peer_packs = peer_rows * band_cols
+                own_packs = own_rows * band_cols
+                loop_packs = max(peer_packs, own_packs)
+
+                for local_idx in cutlass.range(tid, loop_packs, stride):
+                    local_r, col_p = self._row_col_in_band(
+                        local_idx, band_cols, full_band
+                    )
+                    col64 = (col_pack_begin + col_p).to(i64)
+
+                    if local_idx < peer_packs:
+                        peer_byte_ofs = (
+                            (peer_row_begin64 + local_r.to(i64)) * row_packs64 + col64
+                        ) * i64(16)
+                        a0, a1, a2, a3 = gmem_to_rmem(routed_base + peer_byte_ofs)
+                        b0, b1, b2, b3 = gmem_to_rmem(shared_base + peer_byte_ofs)
+                        rmem_to_gmem(
+                            peer_write_base + peer_byte_ofs,
+                            encode_zero(add_bf16x2(a0, b0)),
+                            encode_zero(add_bf16x2(a1, b1)),
+                            encode_zero(add_bf16x2(a2, b2)),
+                            encode_zero(add_bf16x2(a3, b3)),
+                            volatile=True,
+                        )
+
+                    if local_idx < own_packs:
+                        own_in_ofs = (
+                            (own_row_begin64 + local_r.to(i64)) * row_packs64 + col64
+                        ) * i64(16)
+                        own_out_ofs = (local_r.to(i64) * row_packs64 + col64) * i64(16)
+                        a0, a1, a2, a3 = gmem_to_rmem(routed_base + own_in_ofs)
+                        b0, b1, b2, b3 = gmem_to_rmem(shared_base + own_in_ofs)
+                        l0 = add_bf16x2(a0, b0)
+                        l1 = add_bf16x2(a1, b1)
+                        l2 = add_bf16x2(a2, b2)
+                        l3 = add_bf16x2(a3, b3)
+                        poll_addr = local_poll_base + own_in_ofs
+                        p0, p1, p2, p3 = gmem_to_rmem(poll_addr)
+                        while has_zero(p0, p1, p2, p3):
+                            p0, p1, p2, p3 = gmem_to_rmem(poll_addr)
+                        rmem_to_gmem(
+                            out_base + own_out_ofs,
+                            add_bf16x2(l0, p0),
+                            add_bf16x2(l1, p1),
+                            add_bf16x2(l2, p2),
+                            add_bf16x2(l3, p3),
+                            volatile=False,
+                        )
+                        rmem_to_gmem(
+                            poll_addr, i32(0), i32(0), i32(0), i32(0), volatile=True
+                        )
+
+                if own_rows < owner_rows:
+                    tail_row64 = own_rows.to(i64)
+                    for col_p in cutlass.range(tid, band_cols, stride):
+                        tail_ofs = (
+                            tail_row64 * row_packs64 + (col_pack_begin + col_p).to(i64)
+                        ) * i64(16)
+                        rmem_to_gmem(
+                            out_base + tail_ofs,
+                            i32(0),
+                            i32(0),
+                            i32(0),
+                            i32(0),
+                            volatile=False,
+                        )
+
+            # Enforce a two-way handshake on T==1 so 2-stage double-buffering never laps.
+            if tid == i32(0):
+                if peer_rows == i32(0):
+                    rmem_to_gmem(
+                        peer_write_base,
+                        i32(-1),
+                        i32(-1),
+                        i32(-1),
+                        i32(-1),
+                        volatile=True,
+                    )
+                if own_rows == i32(0):
+                    h0, h1, h2, h3 = gmem_to_rmem(local_poll_base)
+                    while has_zero(h0, h1, h2, h3):
+                        h0, h1, h2, h3 = gmem_to_rmem(local_poll_base)
+                    rmem_to_gmem(
+                        local_poll_base,
+                        i32(0),
+                        i32(0),
+                        i32(0),
+                        i32(0),
+                        volatile=True,
+                    )
 
     @cute.jit
     def physical_pack(
@@ -333,7 +605,7 @@ class CuteDslSm120PcieTpComm:
         return done
 
     @cute.jit
-    def __call__(
+    def _run_two_shot(
         self, routed, shared, output, peers, ready, epoch, rank_stride, rank, params
     ):
         i32, i64 = cutlass.Int32, cutlass.Int64
@@ -484,3 +756,43 @@ class CuteDslSm120PcieTpComm:
                         ) == cutlass.Uint32(0xFFFFFFFF):
                             g += stride
                             gd = g + lane >= num_packs
+
+    @cute.jit
+    def __call__(
+        self, routed, shared, output, peers, ready, epoch, rank_stride, rank, params
+    ):
+        if cutlass.const_expr(self.one_shot_ar):
+            self._run_one_shot_ar(
+                routed,
+                shared,
+                output,
+                peers,
+                ready,
+                epoch,
+                rank_stride,
+                rank,
+                params,
+            )
+        elif cutlass.const_expr(self.one_shot_rs):
+            self._run_one_shot_rs(
+                routed,
+                shared,
+                output,
+                peers,
+                ready,
+                epoch,
+                rank_stride,
+                rank,
+            )
+        else:
+            self._run_two_shot(
+                routed,
+                shared,
+                output,
+                peers,
+                ready,
+                epoch,
+                rank_stride,
+                rank,
+                params,
+            )

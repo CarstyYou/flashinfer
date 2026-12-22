@@ -21,13 +21,14 @@ from flashinfer.fused_moe import ReLU2, SiTU, SwiGLU
 from flashinfer.tllm_enums import ActivationType
 from flashinfer.experimental.sm12x_moe_tp.kernels.moe_tp_comm import (
     CuteDslSm120PcieTpComm,
+    TpCollective,
 )
 
 
 class _CreditProbe:
     def __init__(self, world, phase, *, unsafe=False):
         self.comm = CuteDslSm120PcieTpComm(
-            1, 512, True, world, collective="reduce_scatter", num_warps=4
+            1, 512, True, world, collective=TpCollective.REDUCE_SCATTER, num_warps=4
         )
         self.comm.check_push_credit = not unsafe
         self.phase = phase
@@ -73,7 +74,7 @@ class _CreditProbe:
 class _BandIndexProbe:
     def __init__(self, world):
         self.comm = CuteDslSm120PcieTpComm(
-            1, 2048, True, world, collective="reduce_scatter", num_warps=4
+            1, 2048, True, world, collective=TpCollective.REDUCE_SCATTER, num_warps=4
         )
 
     @cute.jit
@@ -759,7 +760,7 @@ def test_rs_nonzero_credit_witness(group, compiled_probes):
     tokens, hidden, packs = world * 2, 128, world * 32
     cfg = Sm12xMoETpConfig(4, hidden, 128, 1, tokens, output_layout="sharded")
     workspace = Nvfp4Fc2TpFusionWorkspace(
-        group, cfg, device, collective="reduce_scatter"
+        group, cfg, device, collective=TpCollective.REDUCE_SCATTER
     )
     try:
         routed = torch.full(
