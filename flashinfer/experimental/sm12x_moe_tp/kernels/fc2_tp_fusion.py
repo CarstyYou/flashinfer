@@ -17,6 +17,7 @@ from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.heuristic import tile_cou
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import _overlaps
 from ....utils import ceil_div
 from .kernel_fc2_tp_fusion import CuteDslSm120MoeNvfp4Fc2TpFusion, make_args, make_cfg
+from .moe_tp_comm import TpCollective
 
 
 _COMPILED: dict = {}
@@ -64,9 +65,9 @@ def _buffer_identity(tensor):
 
 
 class Nvfp4Fc2TpFusionWorkspace:
-    def __init__(self, group, config, device, *, collective):
-        if collective not in ("all_reduce", "reduce_scatter"):
-            raise ValueError("collective must be all_reduce or reduce_scatter")
+    def __init__(self, group, config, device, *, collective: TpCollective):
+        if not isinstance(collective, TpCollective):
+            raise ValueError("collective must be a TpCollective")
         self.collective = collective
         self.group, self.device, self.config = group, device, config
         self.rank, self.world_size = dist.get_rank(group), dist.get_world_size(group)
@@ -82,7 +83,7 @@ class Nvfp4Fc2TpFusionWorkspace:
             None,
         )
         self._export, self._opened, self._zero_shared = None, {}, None
-        self._ops = {}
+        self._ops: dict = {}
         props = torch.cuda.get_device_properties(device)
         self.num_sms, self.sm_version = (
             props.multi_processor_count,
@@ -161,7 +162,7 @@ class Nvfp4Fc2TpFusionWorkspace:
     def output_rows(self, tokens):
         return (
             ceil_div(tokens, self.world_size)
-            if self.collective == "reduce_scatter"
+            if self.collective is TpCollective.REDUCE_SCATTER
             else tokens
         )
 
@@ -297,8 +298,12 @@ class Nvfp4Fc2TpFusionWorkspace:
     def _arguments(self, weights, bucket, plan, shared, out):
         bm, width = plan["fc2"]["bm"], plan["fc2"]["release_columns"]
         fast = (
-            bucket.tokens & (bucket.tokens - 1) == 0
-            and self.hidden_size & (self.hidden_size - 1) == 0
+            False
+            if self.world_size == 2
+            else (
+                bucket.tokens & (bucket.tokens - 1) == 0
+                and self.hidden_size & (self.hidden_size - 1) == 0
+            )
         )
         op_key = bm, width, fast
         if op_key not in self._ops:
