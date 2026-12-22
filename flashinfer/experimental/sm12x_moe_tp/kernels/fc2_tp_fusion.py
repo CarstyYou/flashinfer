@@ -12,6 +12,7 @@ import torch.distributed as dist
 from ....comm import pack_strided_memory
 from ....comm.cuda_ipc import cudart
 from ....comm.pcie_ipc_collectives._lifecycle import bind_stream, joint_check
+from ....comm.pcie_ipc_collectives._topology import collect_pcie_ipc_topology
 from ....fused_moe.cute_dsl.blackwell_sm12x import moe_fp4_fc1_act_q1 as fc1
 from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.heuristic import tile_count
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import _overlaps
@@ -52,6 +53,40 @@ def _select_fc2_tactic(tokens, config, sms):
             width = candidate
             break
     return bm, width
+
+
+def _detect_tp4_switch_pairs(topologies):
+    if len(topologies) != 4:
+        return None
+    by_rank = {t.rank: t for t in topologies}
+    if set(by_rank.keys()) != {0, 1, 2, 3}:
+        return None
+    if (
+        any(not t.hostname for t in topologies)
+        or len({t.hostname for t in topologies}) != 1
+    ):
+        return None
+    uuids = [by_rank[r].device_uuid for r in range(4)]
+    if any(not u for u in uuids) or len(set(uuids)) != 4:
+        return None
+    partners = {}
+    for r in range(4):
+        t = by_rank[r]
+        hb = t.hostbridge_level
+        if t.probe_error is not None or t.pair_errors or hb is None:
+            return None
+        if any(uuids[p] not in t.peer_ancestors for p in range(4) if p != r):
+            return None
+        local = [p for p in range(4) if p != r and t.peer_ancestors[uuids[p]] < hb]
+        if len(local) != 1:
+            return None
+        partners[r] = local[0]
+    if any(partners[partners[r]] != r for r in range(4)):
+        return None
+    pairs = sorted({(min(r, partners[r]), max(r, partners[r])) for r in range(4)})
+    if len(pairs) != 2:
+        return None
+    return (pairs[0][0], pairs[0][1], pairs[1][0], pairs[1][1])
 
 
 def _buffer_identity(tensor):
@@ -149,6 +184,43 @@ class Nvfp4Fc2TpFusionWorkspace:
         except Exception:
             self.destroy()
             raise
+        self.hier_order = None
+        if self.world_size == 4 and self.collective is TpCollective.ALL_REDUCE:
+            candidate = None
+            try:
+                candidate = _detect_tp4_switch_pairs(
+                    collect_pcie_ipc_topology(group, device)
+                )
+            except Exception:
+                candidate = None
+            agreed = [None] * self.world_size
+            try:
+                dist.all_gather_object(agreed, candidate, group=group)
+            except Exception:
+                self.destroy()
+                raise
+            if candidate is not None and all(v == candidate for v in agreed):
+                self.hier_order = candidate
+        error = None
+        try:
+            if self.hier_order is not None and self.hier_order != (0, 1, 2, 3):
+                self._comm_peer_ptrs = torch.tensor(
+                    [pointers[r] for r in self.hier_order],
+                    dtype=torch.int64,
+                    device=device,
+                )
+                self._comm_rank = self.hier_order.index(self.rank)
+                torch.cuda.synchronize(device)
+            else:
+                self._comm_peer_ptrs = self.peer_ptrs
+                self._comm_rank = self.rank
+        except Exception as exception:
+            error = f"{type(exception).__name__}: {exception}"
+        try:
+            self._phase(error, "binding hierarchical peers")
+        except Exception:
+            self.destroy()
+            raise
 
     def _phase(self, error, what):
         return joint_check(
@@ -204,6 +276,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 "completed",
                 "epoch",
                 "peer_ptrs",
+                "_comm_peer_ptrs",
                 "_local_ipc",
                 "_zero_shared",
             )
@@ -297,15 +370,20 @@ class Nvfp4Fc2TpFusionWorkspace:
 
     def _arguments(self, weights, bucket, plan, shared, out):
         bm, width = plan["fc2"]["bm"], plan["fc2"]["release_columns"]
+        hier = self.hier_order is not None
         fast = (
             False
-            if self.world_size == 2
+            if (
+                self.world_size == 2
+                or self.collective is TpCollective.REDUCE_SCATTER
+                or hier
+            )
             else (
                 bucket.tokens & (bucket.tokens - 1) == 0
                 and self.hidden_size & (self.hidden_size - 1) == 0
             )
         )
-        op_key = bm, width, fast
+        op_key = bm, width, fast, hier
         if op_key not in self._ops:
             cfg = make_cfg(
                 (bm, 128, 128), 4, width, fast, self.config.enable_pdl, self.world_size
@@ -317,6 +395,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 fast,
                 self.world_size,
                 collective=self.collective,
+                hier_2x2=hier,
             )
         op = self._ops[op_key]
         args = make_args(
@@ -334,19 +413,20 @@ class Nvfp4Fc2TpFusionWorkspace:
             op.cfg.TILE,
             shared,
             out,
-            self.peer_ptrs,
+            self._comm_peer_ptrs,
             self.ready,
             self.completed,
             self.epoch,
             *bucket.fc2_work,
             self.capacity_packs,
-            self.rank,
+            self._comm_rank,
         )
         key = (
             op.collective,
             bm,
             width,
             fast,
+            hier,
             self.config.enable_pdl,
             self.world_size,
             self.num_sms,
@@ -492,6 +572,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 "completed",
                 "epoch",
                 "peer_ptrs",
+                "_comm_peer_ptrs",
                 "_local_ipc",
                 "_zero_shared",
             ):

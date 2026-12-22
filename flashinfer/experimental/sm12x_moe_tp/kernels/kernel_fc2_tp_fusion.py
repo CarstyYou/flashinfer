@@ -286,6 +286,7 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
         world_size=4,
         *,
         collective: TpCollective,
+        hier_2x2=False,
     ):
         self.collective = collective
         self.cfg, self.grid_x = cfg, grid_x
@@ -314,6 +315,7 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
             world_size,
             collective=collective,
             num_warps=self.num_ipc_warps,
+            hier_2x2=hier_2x2,
         )
 
     @cute.jit
