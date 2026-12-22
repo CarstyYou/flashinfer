@@ -1036,7 +1036,7 @@ class CuteDslSm120PcieTpComm:
         )
 
     @cute.jit
-    def fanout(self, peers, stage, rank_stride, rank, index, destination, a, b, c, d):
+    def publish(self, peers, stage, rank_stride, rank, index, destination, a, b, c, d):
         i64 = cutlass.Int64
         target = stage + rank.to(i64) * rank_stride + index.to(i64)
         rmem_to_gmem(peers[destination].to(i64) + target * i64(16), a, b, c, d)
@@ -1084,7 +1084,7 @@ class CuteDslSm120PcieTpComm:
                 self.clear_input(peers, stage, rank_stride, rank, index, target_rank)
                 if cutlass.const_expr(self.do_gather):
                     if rank != target_rank:
-                        self.fanout(
+                        self.publish(
                             peers,
                             stage,
                             rank_stride,
