@@ -253,8 +253,8 @@ class Sm12xMoETpLayer:
         else:
             meta = route.make_nvfp4_q0_route_workspace(x, ids, cfg.num_experts)
             q0, sf0, raw = meta.q_out, meta.scale_out, None
-        merged = gather and decode and tile[0] == bm
-        if merged:
+        shared_wl = gather and decode and tile[0] == bm
+        if shared_wl:
             fc2_work = meta.worklist, meta.workcount
         else:
             fc2_work = route.make_nvfp4_worklist_workspace(
@@ -273,7 +273,6 @@ class Sm12xMoETpLayer:
             tokens=tokens,
             tile=tile,
             gather=gather,
-            merged=merged,
             meta=meta,
             q0=q0,
             sf0=sf0,
@@ -299,31 +298,22 @@ class Sm12xMoETpLayer:
 
     def _prefix(self, x, ids, topk_weights, bucket, plan):
         from ...fused_moe.cute_dsl.blackwell_sm12x import moe_fp4_fc1_act_q1 as fc1
-        from ...fused_moe.cute_dsl.blackwell_sm12x import (
-            moe_fp4_q0_route_triton as route,
-        )
         from ...quantization.nvfp4_quantization_utils import nvfp4_4over6_code
         from .kernels import routing
 
         cfg, weights = self.config, self.weights
+        fc1_bm = bucket.tile[0] if bucket.tile[0] == 8 else None
         if bucket.gather:
-            if bucket.merged:
-                routing.route_meta_prepare(
-                    ids,
-                    topk_weights,
-                    cfg.num_experts,
-                    bucket.meta,
-                    self._workspace,
-                    plan["fc2"]["bm"],
-                )
-            else:
-                route.nvfp4_route_meta_triton(
-                    ids,
-                    topk_weights,
-                    cfg.num_experts,
-                    workspace=bucket.meta,
-                    tile_m=bucket.tile[0] if bucket.tile[0] == 8 else None,
-                )
+            routing.route_meta_prepare(
+                ids,
+                topk_weights,
+                cfg.num_experts,
+                bucket.meta,
+                self._workspace,
+                plan["fc2"]["bm"],
+                fc1_bm=fc1_bm,
+                fc2_work=bucket.fc2_work,
+            )
             bucket.quantizer.fp4_quantize(
                 x,
                 weights["w1_input_global_scale"],
@@ -338,22 +328,20 @@ class Sm12xMoETpLayer:
                 nvfp4_4over6_code(None),
             )
         else:
-            routing.quantize_q0_route(
+            routing.quantize_q0_route_prepare(
                 x,
                 ids,
                 topk_weights,
                 cfg.num_experts,
                 weights["w1_input_global_scale"],
                 bucket.meta,
+                self._workspace,
+                plan["fc2"]["bm"],
+                bucket.fc2_work,
+                fc1_bm=fc1_bm,
+                fc1_work=bucket.fc1_work,
                 enable_pdl=cfg.enable_pdl,
             )
-            if bucket.tile[0] == 8:
-                route.build_nvfp4_worklist(
-                    bucket.meta.offsets,
-                    *bucket.fc1_work,
-                    bucket.tile[0],
-                    total_rows=ids.numel(),
-                )
         fc1.cute_dsl_sm12x_fc1_act_q1_nvfp4(
             bucket.q0,
             bucket.sf0,
@@ -373,15 +361,6 @@ class Sm12xMoETpLayer:
             workcount=bucket.fc1_work[1],
             **self._activation,
         )
-        if not bucket.merged:
-            routing.prepare_worklist(
-                bucket.meta.offsets,
-                *bucket.fc2_work,
-                plan["fc2"]["bm"],
-                total_rows=ids.numel(),
-                fc2_workspace=self._workspace,
-                num_tokens=x.shape[0],
-            )
 
     def _warmup_plan(self, num_tokens, plan, with_shared):
         error, bucket = None, None
