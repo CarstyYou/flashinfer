@@ -306,3 +306,55 @@ def test_tuner_rolls_back_commit_failures(monkeypatch, failure_stage):
     assert len(warmed) == 7
     assert len(published) == (failure_stage == "publish")
     assert layer._plans[tokens] == previous
+
+
+def test_detect_tp4_switch_pairs_pure():
+    from flashinfer.comm.pcie_ipc_collectives._topology import PcieIpcTopologyEvidence
+    from flashinfer.experimental.sm12x_moe_tp.kernels.fc2_tp_fusion import (
+        _detect_tp4_switch_pairs,
+    )
+
+    uuids = [f"GPU-{i}" for i in range(4)]
+
+    def _ev(rank, ancestors, *, host="h0", hb=2, err=None, pair_err=None):
+        return PcieIpcTopologyEvidence(
+            rank=rank,
+            hostname=host,
+            device_index=rank,
+            device_uuid=uuids[rank],
+            hostbridge_level=hb,
+            peer_ancestors=ancestors,
+            pair_errors=pair_err or {},
+            probe_error=err,
+        )
+
+    std = [
+        _ev(0, {"GPU-1": 1, "GPU-2": 3, "GPU-3": 3}),
+        _ev(1, {"GPU-0": 1, "GPU-2": 3, "GPU-3": 3}),
+        _ev(2, {"GPU-0": 3, "GPU-1": 3, "GPU-3": 1}),
+        _ev(3, {"GPU-0": 3, "GPU-1": 3, "GPU-2": 1}),
+    ]
+    assert _detect_tp4_switch_pairs(std) == (0, 1, 2, 3)
+
+    perm = [
+        _ev(0, {"GPU-1": 3, "GPU-2": 1, "GPU-3": 3}),
+        _ev(1, {"GPU-0": 3, "GPU-2": 3, "GPU-3": 1}),
+        _ev(2, {"GPU-0": 1, "GPU-1": 3, "GPU-3": 3}),
+        _ev(3, {"GPU-0": 3, "GPU-1": 1, "GPU-2": 3}),
+    ]
+    assert _detect_tp4_switch_pairs(perm) == (0, 2, 1, 3)
+
+    one_three = [
+        _ev(0, {"GPU-1": 3, "GPU-2": 3, "GPU-3": 3}),
+        _ev(1, {"GPU-0": 3, "GPU-2": 1, "GPU-3": 1}),
+        _ev(2, {"GPU-0": 3, "GPU-1": 1, "GPU-3": 1}),
+        _ev(3, {"GPU-0": 3, "GPU-1": 1, "GPU-2": 1}),
+    ]
+    assert _detect_tp4_switch_pairs(one_three) is None
+    assert _detect_tp4_switch_pairs(std[:3]) is None
+    cross_host = [std[0], std[1], std[2], _ev(3, std[3].peer_ancestors, host="h1")]
+    assert _detect_tp4_switch_pairs(cross_host) is None
+    empty_host = [std[0], std[1], std[2], _ev(3, std[3].peer_ancestors, host="")]
+    assert _detect_tp4_switch_pairs(empty_host) is None
+    with_err = [std[0], std[1], std[2], _ev(3, std[3].peer_ancestors, err="nvml fail")]
+    assert _detect_tp4_switch_pairs(with_err) is None

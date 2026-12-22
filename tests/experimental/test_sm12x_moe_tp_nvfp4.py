@@ -160,9 +160,15 @@ def _check(layer, data, output, shared, *, factor=1.0):
     partial = local if shared is None else (local + shared).bfloat16()
     parts = [torch.empty_like(partial) for _ in range(layer.world_size)]
     dist.all_gather(parts, partial, group=layer.group)
-    expected = parts[0]
-    for value in parts[1:]:
-        expected = (expected + value).bfloat16()
+    if workspace.hier_order is not None:
+        a0, a1, b0, b1 = workspace.hier_order
+        expected = (
+            (parts[a0] + parts[a1]).bfloat16() + (parts[b0] + parts[b1]).bfloat16()
+        ).bfloat16()
+    else:
+        expected = parts[0]
+        for value in parts[1:]:
+            expected = (expected + value).bfloat16()
     if layer.config.output_layout == "sharded":
         rows = output.shape[0]
         padded = torch.zeros(
@@ -986,3 +992,94 @@ def test_bm16_power_two_tactics(group, layout, width):
             graph.replay()
             torch.cuda.synchronize()
             _check(layer, data, actual, None)
+
+
+def test_sharded_mixed_tokens_double_buffer_safety(group):
+    seq = (8, 5, 1, 6, 2, 9, 3, 8, 1)
+    base, weights = _fixture(9, ReLU2(), 512)
+    world = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    parts = [torch.empty_like(base.reference) for _ in range(world)]
+    dist.all_gather(parts, base.reference, group=group)
+    full_ref = sum(p.float() for p in parts).bfloat16()
+    expected_by_t = {}
+    for t in set(seq):
+        owner_rows = (t + world - 1) // world
+        begin = rank * owner_rows
+        end = min(t, begin + owner_rows)
+        exp = torch.zeros((owner_rows, 512), dtype=torch.bfloat16, device=base.x.device)
+        if end > begin:
+            exp[: end - begin] = full_ref[begin:end]
+        expected_by_t[t] = exp
+
+    cfg = Sm12xMoETpConfig(
+        4, 512, 256, 2, 16, activation=ReLU2(), output_layout="sharded"
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        for t in sorted(set(seq)):
+            layer.warmup(t, with_shared=False)
+        outputs = []
+        for idx, t in enumerate(seq * 2):
+            if (idx % world) == rank:
+                torch.cuda._sleep(500_000)
+            out = layer.forward(
+                base.x[:t].contiguous(),
+                base.ids[:t].contiguous(),
+                base.router_weights[:t].contiguous(),
+            ).clone()
+            outputs.append((t, out))
+        torch.cuda.synchronize()
+        for t, actual in outputs:
+            exp = expected_by_t[t]
+            owner_rows = exp.shape[0]
+            valid = max(0, min(owner_rows, t - rank * owner_rows))
+            if valid > 0:
+                assert calc_diff(actual[:valid], exp[:valid]) < 2e-3
+            if valid < owner_rows:
+                assert torch.count_nonzero(actual[valid:]).item() == 0
+        assert torch.count_nonzero(layer._workspace._local_ipc).item() == 0
+
+
+def test_replicated_hier_2x2_mixed_tokens(group):
+    if dist.get_world_size(group) != 4:
+        pytest.skip("TP4 hierarchical 2+2 AllReduce test")
+    seq = (64, 5, 1, 32, 2, 16, 3, 64, 8, 1)
+    base, weights = _fixture(64, ReLU2(), 512)
+    world = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    parts = [torch.empty_like(base.reference) for _ in range(world)]
+    dist.all_gather(parts, base.reference, group=group)
+    cfg = Sm12xMoETpConfig(
+        4, 512, 256, 2, 64, activation=ReLU2(), output_layout="replicated"
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        hier = layer._workspace.hier_order
+        if hier is not None:
+            a0, a1, b0, b1 = hier
+            full_ref = (
+                (parts[a0] + parts[a1]).bfloat16() + (parts[b0] + parts[b1]).bfloat16()
+            ).bfloat16()
+        else:
+            full_ref = parts[0]
+            for p in parts[1:]:
+                full_ref = (full_ref + p).bfloat16()
+        for t in sorted(set(seq)):
+            layer.warmup(t, with_shared=False)
+        outputs = []
+        for idx, t in enumerate(seq * 2):
+            if (idx % world) == rank:
+                torch.cuda._sleep(500_000)
+            out = layer.forward(
+                base.x[:t].contiguous(),
+                base.ids[:t].contiguous(),
+                base.router_weights[:t].contiguous(),
+            ).clone()
+            outputs.append((t, out))
+        torch.cuda.synchronize()
+        for t, actual in outputs:
+            assert calc_diff(actual, full_ref[:t]) < 2e-3
+            gathered = [torch.empty_like(actual) for _ in range(world)]
+            dist.all_gather(gathered, actual, group=group)
+            for r_i in range(1, world):
+                assert torch.equal(gathered[0], gathered[r_i])
+        assert torch.count_nonzero(layer._workspace._local_ipc).item() == 0
