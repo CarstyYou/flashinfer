@@ -26,7 +26,7 @@ from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.sm12x_blockscaled_layout 
     Sm120SfConfigNvfp4,
     compute_padded_offset,
 )
-from .moe_tp_comm import CuteDslSm120PcieTpComm, TpCollective, add_completion
+from .comm import CuteDslSm120PcieIpcBase, add_completion
 from ....fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize import (
     mma,
     make_args as make_fc2_args,
@@ -35,10 +35,9 @@ from ....fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize import (
 
 RELEASE_COLUMNS = (512, 1024, 2048)
 REG_PROD_BY_TACTIC = {
-    (bm, 128, width, fast, world_size): 88
+    (bm, 128, width, world_size): 88
     for bm in (8, 16)
     for width in RELEASE_COLUMNS
-    for fast in (False, True)
     for world_size in (2, 4)
 }
 
@@ -47,7 +46,6 @@ def make_cfg(
     tile,
     ab_stage,
     release_columns=1024,
-    power_two_layout=True,
     enable_pdl=False,
     world_size=4,
 ):
@@ -80,9 +78,7 @@ def make_cfg(
         physical,
         epi_bar_id=3,
         union_smem=False,
-        reg_prod=REG_PROD_BY_TACTIC[
-            (tile[0], tile[1], release_columns, power_two_layout, world_size)
-        ],
+        reg_prod=REG_PROD_BY_TACTIC[(tile[0], tile[1], release_columns, world_size)],
         enable_pdl=enable_pdl,
     )
 
@@ -282,13 +278,9 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
         cfg,
         grid_x,
         release_columns,
-        power_two_layout,
-        world_size=4,
-        *,
-        collective: TpCollective,
-        hier_2x2=False,
+        comm: CuteDslSm120PcieIpcBase,
     ):
-        self.collective = collective
+        assert isinstance(comm, CuteDslSm120PcieIpcBase)
         self.cfg, self.grid_x = cfg, grid_x
         self.mma, self.sf = cfg.mma, cfg.load_sf
         self.num_math_warps, self.mma_threads = cfg.num_math_warps, cfg.mma_threads
@@ -308,15 +300,10 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
             < cfg.REGS_PER_SM
         )
         self.band_columns = release_columns // cfg.TILE[0]
-        self.comm = CuteDslSm120PcieTpComm(
-            grid_x,
-            release_columns,
-            power_two_layout,
-            world_size,
-            collective=collective,
-            num_warps=self.num_ipc_warps,
-            hier_2x2=hier_2x2,
-        )
+        assert comm.grid_x == grid_x
+        assert comm.release_packs == release_columns // 8
+        assert comm.num_warps == self.num_ipc_warps
+        self.comm = comm
 
     @cute.jit
     def __call__(
@@ -449,7 +436,6 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
         )
 
         self.storage = SharedStorage
-        comm_params = self.comm.make_params(gShared, rank)
         self.kernel(
             tiledmma,
             tiled_r2s,
@@ -483,7 +469,6 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
             workcount,
             capacity_packs,
             rank,
-            comm_params,
         ).launch(
             grid=[self.grid_x, 1, 1],
             block=[self.threads, 1, 1],
@@ -527,7 +512,6 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
         workcount: cute.Tensor,
         capacity_packs,
         rank,
-        comm_params,
     ):
         cfg = self.cfg
         i32 = cutlass.Int32
@@ -707,7 +691,6 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
                     gEpoch,
                     capacity_packs,
                     rank,
-                    comm_params,
                 )
 
         else:

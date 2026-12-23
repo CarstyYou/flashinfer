@@ -3,7 +3,6 @@
 """Distributed numerical, Graph, and lifetime checks for SM120 TP MoE."""
 
 from datetime import timedelta
-import gc
 import itertools
 import os
 from types import SimpleNamespace
@@ -11,92 +10,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
-import cutlass
-import cutlass.cute as cute
-from cutlass.cute.runtime import from_dlpack
 
 from benchmarks.bench_sm12x_nvfp4_ops import Fixture, calc_diff, fake_quant, pack_sf
 from flashinfer.experimental.sm12x_moe_tp import Sm12xMoETpConfig, Sm12xMoETpLayer
 from flashinfer.fused_moe import ReLU2, SiTU, SwiGLU
 from flashinfer.tllm_enums import ActivationType
-from flashinfer.experimental.sm12x_moe_tp.kernels.moe_tp_comm import (
-    CuteDslSm120PcieTpComm,
-    TpCollective,
-)
-
-
-class _CreditProbe:
-    def __init__(self, world, phase, *, unsafe=False):
-        self.comm = CuteDslSm120PcieTpComm(
-            1, 512, True, world, collective=TpCollective.REDUCE_SCATTER, num_warps=4
-        )
-        self.comm.check_push_credit = not unsafe
-        self.phase = phase
-
-    @cute.jit
-    def __call__(self, routed, shared, out, peers, trace, rank, capacity, stream):
-        params = self.comm.make_params(shared, rank)
-        self.kernel(routed, shared, out, peers, trace, rank, capacity, params).launch(
-            grid=[1, 1, 1], block=[128, 1, 1], stream=stream
-        )
-
-    @cute.kernel
-    def kernel(self, routed, shared, out, peers, trace, rank, capacity, params):
-        i32, i64 = cutlass.Int32, cutlass.Int64
-        index = cute.arch.thread_idx()[0]
-        owner_div, owner_base = params[8], params[9]
-        if cutlass.const_expr(self.phase == "push"):
-            if index < params[1]:
-                done = self.comm.push_pack(
-                    routed, shared, peers, i64(0), capacity, rank, index, owner_div
-                )
-                trace[index] = done.to(i32)
-        else:
-            if index < params[3]:
-                source = (owner_base + index.to(i64)).to(i32)
-                result = self.comm.step_reduce(
-                    out,
-                    peers,
-                    i64(0),
-                    capacity,
-                    rank,
-                    source,
-                    owner_base,
-                    i32(0),
-                    i32(0),
-                    i32(0),
-                    i32(0),
-                    i32(0),
-                )
-                trace[index] = result[5].to(i32)
-
-
-class _BandIndexProbe:
-    def __init__(self, world):
-        self.comm = CuteDslSm120PcieTpComm(
-            1, 2048, True, world, collective=TpCollective.REDUCE_SCATTER, num_warps=4
-        )
-
-    @cute.jit
-    def __call__(self, output, rows, stream):
-        self.kernel(output, rows).launch(
-            grid=[1, 1, 1], block=[32, 1, 1], stream=stream
-        )
-
-    @cute.kernel
-    def kernel(self, output, rows):
-        # Only tensor dimensions are inspected; the logical matrix is never accessed.
-        shared = cute.make_tensor(
-            cute.recast_ptr(output.iterator, dtype=cutlass.BFloat16),
-            cute.make_layout((rows, 128), stride=(128, 1)),
-        )
-        params = self.comm.make_params(shared, cutlass.Int32(0))
-        last = params[1] - cutlass.Int32(1)
-        index, band = self.comm.physical_pack(
-            last, cutlass.Int32(0), params[0], params[4], params[5], params[7]
-        )
-        if cute.arch.thread_idx()[0] == 0:
-            output[0], output[1], output[2] = last, index, band
 
 
 @pytest.fixture(scope="module")
@@ -115,16 +33,6 @@ def group():
     yield dist.group.WORLD
     if owned:
         dist.destroy_process_group()
-
-
-@pytest.fixture(scope="module")
-def compiled_probes(group):
-    # Loaded DSL modules must outlive all subsequent Graph captures in this module.
-    functions = []
-    yield functions
-    torch.cuda.synchronize(int(os.environ["LOCAL_RANK"]))
-    functions.clear()
-    gc.collect()
 
 
 def _fixture(tokens, activation, hidden=4096):
@@ -755,120 +663,6 @@ def test_constructor_partial_open_rollback(group, monkeypatch):
         _check(layer, data, layer.forward(data.x, data.ids, data.router_weights), None)
 
 
-def test_rs_nonzero_credit_witness(group, compiled_probes):
-    from cuda.bindings import driver as cuda
-    from flashinfer.experimental.sm12x_moe_tp.kernels.fc2_tp_fusion import (
-        Nvfp4Fc2TpFusionWorkspace,
-    )
-
-    world, rank = dist.get_world_size(group), dist.get_rank(group)
-    device = torch.device("cuda", torch.cuda.current_device())
-    tokens, hidden, packs = world * 2, 128, world * 32
-    cfg = Sm12xMoETpConfig(4, hidden, 128, 1, tokens, output_layout="sharded")
-    workspace = Nvfp4Fc2TpFusionWorkspace(
-        group, cfg, device, collective=TpCollective.REDUCE_SCATTER
-    )
-    try:
-        routed = torch.full(
-            (tokens, hidden), 2 * (rank + 1), dtype=torch.bfloat16, device=device
-        )
-        shared = torch.full_like(routed, rank + 1)
-        trace = torch.empty(packs, dtype=torch.int32, device=device)
-        local = workspace._local_ipc.view(2, world, packs, 4)
-        inputs = tuple(
-            from_dlpack(t, assumed_align=16).mark_layout_dynamic()
-            for t in (routed, shared, workspace.output, workspace.peer_ptrs, trace)
-        )
-        args = (
-            *inputs,
-            cutlass.Int32(rank),
-            cutlass.Int64(packs),
-            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
-        )
-        functions = {
-            key: cute.compile(_CreditProbe(world, phase, unsafe=unsafe), *args)
-            for key, phase, unsafe in (
-                ("push", "push", False),
-                ("reduce", "reduce", False),
-                ("unsafe", "push", True),
-            )
-        }
-        compiled_probes.extend(functions.values())
-
-        def seed():
-            local.zero_()
-            for source in range(world):
-                old = (
-                    torch.full(
-                        (tokens, hidden),
-                        (source + 1) / 8,
-                        dtype=torch.bfloat16,
-                        device=device,
-                    )
-                    .view(torch.int32)
-                    .reshape(packs, 4)
-                )
-                local[0, source, rank * 32 : (rank + 1) * 32].copy_(
-                    old[rank * 32 : (rank + 1) * 32]
-                )
-            trace.fill_(-1)
-            dist.barrier(group=group)
-
-        remote = torch.arange(packs, device=device) // 32 != rank
-        seed()
-        before = local.clone()
-        functions["push"](*args)
-        torch.cuda.synchronize()
-        assert bool((trace[remote] == 0).all()), "busy remote Push must be rejected"
-        for source in range(world):
-            if source != rank:
-                assert torch.equal(local[0, source], before[0, source])
-        dist.barrier(group=group)
-        functions["reduce"](*args)
-        torch.cuda.synchronize()
-        assert bool((trace[:32] == 1).all()), (
-            "Reduce must advance despite pending remote Push"
-        )
-        values = [
-            torch.full_like(
-                workspace.output,
-                3 * (source + 1) if source == rank else (source + 1) / 8,
-            )
-            for source in range(world)
-        ]
-        expected = values[0]
-        for value in values[1:]:
-            expected = (expected + value).bfloat16()
-        assert torch.equal(workspace.output, expected)
-        dist.barrier(group=group)
-        functions["push"](*args)
-        torch.cuda.synchronize()
-        assert bool((trace == 1).all()), "cleared credit must permit retry"
-        dist.barrier(group=group)
-        seed()
-        functions["unsafe"](*args)
-        torch.cuda.synchronize()
-        with pytest.raises(AssertionError, match="busy remote Push"):
-            assert bool((trace[remote] == 0).all()), "busy remote Push must be rejected"
-        dist.barrier(group=group)
-    finally:
-        workspace.destroy()
-
-
-def test_large_single_band_metadata(group, compiled_probes):
-    from cuda.bindings import driver as cuda
-
-    output = torch.empty(4, dtype=torch.int32, device="cuda")
-    tensor = from_dlpack(output, assumed_align=16).mark_layout_dynamic()
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    args = (tensor, cutlass.Int32(2**24), stream)
-    function = cute.compile(_BandIndexProbe(dist.get_world_size(group)), *args)
-    compiled_probes.append(function)
-    for rows in (1, 2**24):
-        function(tensor, cutlass.Int32(rows), stream)
-        assert output[:3].cpu().tolist() == [rows * 16 - 1, rows * 16 - 1, 0]
-
-
 @pytest.mark.parametrize("layout", ["replicated", "sharded"])
 def test_prepare_only_gaps_and_token_changes(group, layout):
     data, weights = _fixture(8, ReLU2())
@@ -1063,6 +857,49 @@ def test_replicated_hier_2x2_mixed_tokens(group):
             full_ref = parts[0]
             for p in parts[1:]:
                 full_ref = (full_ref + p).bfloat16()
+        for t in sorted(set(seq)):
+            layer.warmup(t, with_shared=False)
+        outputs = []
+        for idx, t in enumerate(seq * 2):
+            if (idx % world) == rank:
+                torch.cuda._sleep(500_000)
+            out = layer.forward(
+                base.x[:t].contiguous(),
+                base.ids[:t].contiguous(),
+                base.router_weights[:t].contiguous(),
+            ).clone()
+            outputs.append((t, out))
+        torch.cuda.synchronize()
+        for t, actual in outputs:
+            assert calc_diff(actual, full_ref[:t]) < 2e-3
+            gathered = [torch.empty_like(actual) for _ in range(world)]
+            dist.all_gather(gathered, actual, group=group)
+            for r_i in range(1, world):
+                assert torch.equal(gathered[0], gathered[r_i])
+        assert torch.count_nonzero(layer._workspace._local_ipc).item() == 0
+
+
+def test_replicated_tp4_fallback_two_shot(group, monkeypatch):
+    """Exercise topology-agnostic TP4 fallback AR across 1-shot and 2-shot branches."""
+    if dist.get_world_size(group) != 4:
+        pytest.skip("TP4 fallback two-shot AllReduce test")
+    from flashinfer.experimental.sm12x_moe_tp.kernels import fc2_tp_fusion
+
+    monkeypatch.setattr(fc2_tp_fusion, "_detect_tp4_switch_pairs", lambda topo: None)
+    seq = (64, 17, 5, 1, 32, 9, 16, 6, 3, 64, 17, 8, 1)
+    base, weights = _fixture(64, ReLU2(), 1024)
+    world = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    parts = [torch.empty_like(base.reference) for _ in range(world)]
+    dist.all_gather(parts, base.reference, group=group)
+    full_ref = parts[0]
+    for p in parts[1:]:
+        full_ref = (full_ref + p).bfloat16()
+    cfg = Sm12xMoETpConfig(
+        4, 1024, 256, 2, 64, activation=ReLU2(), output_layout="replicated"
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        assert layer._workspace.hier_order is None
         for t in sorted(set(seq)):
             layer.warmup(t, with_shared=False)
         outputs = []

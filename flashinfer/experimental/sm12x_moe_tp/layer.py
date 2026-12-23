@@ -115,7 +115,7 @@ class Sm12xMoETpLayer:
                             )
                         self.weights[key] = unit
                 from .kernels.fc2_tp_fusion import Nvfp4Fc2TpFusionWorkspace
-                from .kernels.moe_tp_comm import TpCollective
+                from .kernels.comm import TpCollective
             except Exception as exception:
                 error = f"{type(exception).__name__}: {exception}"
             self._joint(error, "preparing workspace construction")

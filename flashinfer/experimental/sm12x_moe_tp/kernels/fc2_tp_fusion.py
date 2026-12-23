@@ -18,7 +18,7 @@ from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.heuristic import tile_cou
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import _overlaps
 from ....utils import ceil_div
 from .kernel_fc2_tp_fusion import CuteDslSm120MoeNvfp4Fc2TpFusion, make_args, make_cfg
-from .moe_tp_comm import TpCollective
+from .comm import TpCollective, make_pcie_tp_comm
 
 
 _COMPILED: dict = {}
@@ -371,31 +371,24 @@ class Nvfp4Fc2TpFusionWorkspace:
     def _arguments(self, weights, bucket, plan, shared, out):
         bm, width = plan["fc2"]["bm"], plan["fc2"]["release_columns"]
         hier = self.hier_order is not None
-        fast = (
-            False
-            if (
-                self.world_size == 2
-                or self.collective is TpCollective.REDUCE_SCATTER
-                or hier
-            )
-            else (
-                bucket.tokens & (bucket.tokens - 1) == 0
-                and self.hidden_size & (self.hidden_size - 1) == 0
-            )
-        )
-        op_key = bm, width, fast, hier
+        op_key = bm, width, hier
         if op_key not in self._ops:
             cfg = make_cfg(
-                (bm, 128, 128), 4, width, fast, self.config.enable_pdl, self.world_size
+                (bm, 128, 128), 4, width, self.config.enable_pdl, self.world_size
+            )
+            comm = make_pcie_tp_comm(
+                self.num_sms,
+                width,
+                self.world_size,
+                collective=self.collective,
+                num_warps=cfg.WARPS_PER_WG,
+                hier_2x2=hier,
             )
             self._ops[op_key] = CuteDslSm120MoeNvfp4Fc2TpFusion(
                 cfg,
                 self.num_sms,
                 width,
-                fast,
-                self.world_size,
-                collective=self.collective,
-                hier_2x2=hier,
+                comm,
             )
         op = self._ops[op_key]
         args = make_args(
@@ -422,13 +415,10 @@ class Nvfp4Fc2TpFusionWorkspace:
             self._comm_rank,
         )
         key = (
-            op.collective,
+            op.comm.cache_key,
             bm,
             width,
-            fast,
-            hier,
             self.config.enable_pdl,
-            self.world_size,
             self.num_sms,
             self.sm_version,
         )
