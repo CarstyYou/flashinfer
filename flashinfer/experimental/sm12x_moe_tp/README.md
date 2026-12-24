@@ -1,10 +1,9 @@
 # Experimental SM120 TP MoE
 
-Owner: Carsty You (`@CarstyYou`). Tracking issue: pending maintainer review;
-no tracking issue has been created yet. Target: review the API and correctness
-within four weeks before deciding graduation or removal.
+Owner: Carsty You (`@CarstyYou`). Tracking issue: #11102. Target: review the API
+and correctness within four weeks before deciding graduation or removal.
 
-This JIT-only entry supports NVFP4 W4A4 on same-host PCIe SM120 TP2/TP4.
+This JIT-only entry supports NVFP4 W4A4 on same-host PCIe SM120 TP2/TP4/TP8.
 It does not participate in `MoELayer` automatic backend selection. The public
 types currently live in this experimental package while the TP-specific API
 is reviewed.
@@ -81,7 +80,7 @@ protocol or host collective. Legacy v1 JSON
 autotune files do not persist these protocol records. `config.plan` accepts a
 fixed versioned JSON-safe dict and takes precedence over cached plans.
 
-Sharded input, TP8, and prefill chunking are not supported in this release.
+Sharded input and prefill chunking are not supported in this release.
 No end-to-end application speedup
 is claimed before the final implementation is validated and measured.
 
@@ -91,5 +90,6 @@ Validation entry points (run from the source checkout):
 python -m pytest tests/cpu/test_sm12x_moe_tp_api.py
 torchrun --standalone --nproc-per-node=2 -m pytest -x tests/experimental/test_sm12x_moe_tp_nvfp4.py
 torchrun --standalone --nproc-per-node=4 -m pytest -x tests/experimental/test_sm12x_moe_tp_nvfp4.py
+torchrun --standalone --nproc-per-node=8 -m pytest -x tests/experimental/test_sm12x_moe_tp_nvfp4.py
 torchrun --standalone --nproc-per-node=2 examples/experimental/sm12x_moe_tp_nvfp4.py
 ```
