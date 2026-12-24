@@ -158,14 +158,16 @@ class CuteDslSm120PcieReduceScatterTp8Hier(CuteDslSm120PcieIpcBase):
         *,
         num_warps=4,
         max_ctas=TP8_DEFAULT_MAX_CTAS,
+        barrier_sc=True,
     ):
         super().__init__(grid_x, release_columns, world_size=8, num_warps=num_warps)
         self.max_ctas = min(int(grid_x), int(max_ctas), TP8_MAX_IPC_BLOCKS)
+        self.barrier_sc = bool(barrier_sc)
         assert self.max_ctas > 0
 
     @property
     def cache_key(self):
-        return ("reduce_scatter_tp8_hier_4x4", 8, self.max_ctas)
+        return ("reduce_scatter_tp8_hier_4x4", 8, self.max_ctas, self.barrier_sc)
 
     @cute.jit
     def __call__(self, routed, shared, output, peers, ready, epoch, rank_stride, rank):
@@ -226,7 +228,13 @@ class CuteDslSm120PcieReduceScatterTp8Hier(CuteDslSm120PcieIpcBase):
 
                 island_mask = i32(0x0F) if island_base == i32(0) else i32(0xF0)
                 self._block_mask_barrier(
-                    peers, rank_stride, rank, bidx, ipc_tid, island_mask
+                    peers,
+                    rank_stride,
+                    rank,
+                    bidx,
+                    ipc_tid,
+                    island_mask,
+                    fence_before_release=self.barrier_sc,
                 )
 
                 mirror = rank ^ i32(4)
@@ -255,7 +263,13 @@ class CuteDslSm120PcieReduceScatterTp8Hier(CuteDslSm120PcieIpcBase):
 
                 cross_mask = (i32(1) << rank) | (i32(1) << mirror)
                 self._block_mask_barrier(
-                    peers, rank_stride, rank, bidx, ipc_tid, cross_mask
+                    peers,
+                    rank_stride,
+                    rank,
+                    bidx,
+                    ipc_tid,
+                    cross_mask,
+                    fence_before_release=self.barrier_sc,
                 )
 
                 own_begin = rank * owner_rows

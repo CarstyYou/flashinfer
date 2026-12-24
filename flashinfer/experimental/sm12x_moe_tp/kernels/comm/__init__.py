@@ -45,10 +45,14 @@ def pcie_tp_comm_regime_key(
 ):
     """Allocation-free host cache discriminator for make_pcie_tp_comm."""
     assert band_bytes is None or (type(band_bytes) is int and band_bytes > 0)
-    if world_size == 8 and collective is TpCollective.ALL_REDUCE and hierarchical:
+    if world_size == 8 and hierarchical:
         if band_bytes is not None and band_bytes <= TP8_AR_NOFENCE_MAX_BYTES:
             return (True, "nofence")
-        if band_bytes is not None and band_bytes >= TP8_AR_RING_SYNC_MIN_BYTES:
+        if (
+            collective is TpCollective.ALL_REDUCE
+            and band_bytes is not None
+            and band_bytes >= TP8_AR_RING_SYNC_MIN_BYTES
+        ):
             return (True, "ring_sync")
         return (True, "sc")
     return (bool(hierarchical),)
@@ -71,8 +75,14 @@ def make_pcie_tp_comm(
     if world_size == 8:
         if collective is TpCollective.REDUCE_SCATTER:
             if hierarchical:
+                barrier_sc = not (
+                    band_bytes is not None and band_bytes <= TP8_AR_NOFENCE_MAX_BYTES
+                )
                 return CuteDslSm120PcieReduceScatterTp8Hier(
-                    grid_x, release_columns, num_warps=num_warps
+                    grid_x,
+                    release_columns,
+                    num_warps=num_warps,
+                    barrier_sc=barrier_sc,
                 )
             return CuteDslSm120PcieReduceScatterTp8Flat(
                 grid_x, release_columns, num_warps=num_warps
