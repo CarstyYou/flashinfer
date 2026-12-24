@@ -358,3 +358,191 @@ def test_detect_tp4_switch_pairs_pure():
     assert _detect_tp4_switch_pairs(empty_host) is None
     with_err = [std[0], std[1], std[2], _ev(3, std[3].peer_ancestors, err="nvml fail")]
     assert _detect_tp4_switch_pairs(with_err) is None
+
+
+def test_detect_tp8_islands_and_tactic_pure():
+    from flashinfer.comm.pcie_ipc_collectives._topology import PcieIpcTopologyEvidence
+    from flashinfer.experimental.sm12x_moe_tp.config import Sm12xMoETpConfig
+    from flashinfer.experimental.sm12x_moe_tp.kernels.comm import (
+        CuteDslSm120PcieAllReduceTp8Flat,
+        CuteDslSm120PcieAllReduceTp8Hier,
+        CuteDslSm120PcieReduceScatterTp8Flat,
+        CuteDslSm120PcieReduceScatterTp8Hier,
+        TpCollective,
+        make_pcie_tp_comm,
+    )
+    from flashinfer.experimental.sm12x_moe_tp.kernels.fc2_tp_fusion import (
+        _detect_tp8_islands,
+        _select_fc2_tactic,
+    )
+
+    uuids = [f"GPU-{i}" for i in range(8)]
+
+    def _ev(rank, islands, *, host="h0", err=None):
+        anc = {}
+        my_isl = 0 if rank in islands[0] else 1
+        for p in range(8):
+            if p == rank:
+                continue
+            p_isl = 0 if p in islands[0] else 1
+            if p_isl != my_isl:
+                anc[uuids[p]] = 4  # SYS
+            elif (rank ^ 1) == p:
+                anc[uuids[p]] = 1  # PXB
+            else:
+                anc[uuids[p]] = 3  # NODE
+        return PcieIpcTopologyEvidence(
+            rank=rank,
+            hostname=host,
+            device_index=rank,
+            device_uuid=uuids[rank],
+            hostbridge_level=2,
+            peer_ancestors=anc,
+            pair_errors={},
+            probe_error=err,
+        )
+
+    std = [_ev(r, ((0, 1, 2, 3), (4, 5, 6, 7))) for r in range(8)]
+    assert _detect_tp8_islands(std) == (0, 1, 2, 3, 4, 5, 6, 7)
+
+    perm = [_ev(r, ((0, 2, 4, 6), (1, 3, 5, 7))) for r in range(8)]
+    assert _detect_tp8_islands(perm) == (0, 2, 4, 6, 1, 3, 5, 7)
+
+    assert _detect_tp8_islands(std[:7]) is None
+    assert (
+        _detect_tp8_islands(
+            std[:-1] + [_ev(7, ((0, 1, 2, 3), (4, 5, 6, 7)), host="h1")]
+        )
+        is None
+    )
+    assert (
+        _detect_tp8_islands(
+            std[:-1] + [_ev(7, ((0, 1, 2, 3), (4, 5, 6, 7)), err="nvml fail")]
+        )
+        is None
+    )
+    single_sw = [
+        PcieIpcTopologyEvidence(
+            rank=r,
+            hostname="h0",
+            device_index=r,
+            device_uuid=uuids[r],
+            hostbridge_level=2,
+            peer_ancestors={
+                uuids[p]: (0 if (r // 4) == (p // 4) else 1) for p in range(8) if p != r
+            },
+            pair_errors={},
+            probe_error=None,
+        )
+        for r in range(8)
+    ]
+    assert _detect_tp8_islands(single_sw) is None
+
+    assert isinstance(
+        make_pcie_tp_comm(
+            110, 2048, 8, collective=TpCollective.REDUCE_SCATTER, hierarchical=True
+        ),
+        CuteDslSm120PcieReduceScatterTp8Hier,
+    )
+    assert isinstance(
+        make_pcie_tp_comm(
+            110, 2048, 8, collective=TpCollective.REDUCE_SCATTER, hierarchical=False
+        ),
+        CuteDslSm120PcieReduceScatterTp8Flat,
+    )
+    assert isinstance(
+        make_pcie_tp_comm(
+            110, 2048, 8, collective=TpCollective.ALL_REDUCE, hierarchical=True
+        ),
+        CuteDslSm120PcieAllReduceTp8Hier,
+    )
+    ar_small = make_pcie_tp_comm(
+        110,
+        2048,
+        8,
+        collective=TpCollective.ALL_REDUCE,
+        hierarchical=True,
+        band_bytes=32 * 1024,
+    )
+    ar_mid = make_pcie_tp_comm(
+        110,
+        2048,
+        8,
+        collective=TpCollective.ALL_REDUCE,
+        hierarchical=True,
+        band_bytes=128 * 1024,
+    )
+    ar_large = make_pcie_tp_comm(
+        110,
+        2048,
+        8,
+        collective=TpCollective.ALL_REDUCE,
+        hierarchical=True,
+        band_bytes=1024 * 1024,
+    )
+    assert (ar_small.max_ctas, ar_small.barrier_sc, ar_small.ring_sync) == (
+        16,
+        False,
+        False,
+    )
+    assert (ar_mid.max_ctas, ar_mid.barrier_sc, ar_mid.ring_sync) == (16, True, False)
+    assert (ar_large.max_ctas, ar_large.barrier_sc, ar_large.ring_sync) == (
+        8,
+        True,
+        True,
+    )
+    assert len({ar_small.cache_key, ar_mid.cache_key, ar_large.cache_key}) == 3
+    assert (
+        make_pcie_tp_comm(
+            110,
+            2048,
+            8,
+            collective=TpCollective.ALL_REDUCE,
+            hierarchical=True,
+            band_bytes=64 * 1024,
+        ).barrier_sc
+        is False
+    )
+    assert (
+        make_pcie_tp_comm(
+            110,
+            2048,
+            8,
+            collective=TpCollective.ALL_REDUCE,
+            hierarchical=True,
+            band_bytes=64 * 1024 + 1,
+        ).barrier_sc
+        is True
+    )
+    assert (
+        make_pcie_tp_comm(
+            110,
+            2048,
+            8,
+            collective=TpCollective.ALL_REDUCE,
+            hierarchical=True,
+            band_bytes=1024 * 1024 - 1,
+        ).ring_sync
+        is False
+    )
+    for bad_bytes in (0, -16, False, True):
+        with pytest.raises(AssertionError):
+            make_pcie_tp_comm(
+                110,
+                2048,
+                8,
+                collective=TpCollective.ALL_REDUCE,
+                hierarchical=True,
+                band_bytes=bad_bytes,
+            )
+    assert isinstance(
+        make_pcie_tp_comm(
+            110, 2048, 8, collective=TpCollective.ALL_REDUCE, hierarchical=False
+        ),
+        CuteDslSm120PcieAllReduceTp8Flat,
+    )
+
+    cfg = Sm12xMoETpConfig(288, 4096, 256, 8, 128)
+    for t in (8, 16, 32, 64, 128):
+        _, w = _select_fc2_tactic(t, cfg, 110, world_size=8)
+        assert w == 2048

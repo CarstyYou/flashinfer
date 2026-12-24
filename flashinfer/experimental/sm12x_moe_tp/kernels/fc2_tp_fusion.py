@@ -18,13 +18,18 @@ from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.heuristic import tile_cou
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import _overlaps
 from ....utils import ceil_div
 from .kernel_fc2_tp_fusion import CuteDslSm120MoeNvfp4Fc2TpFusion, make_args, make_cfg
-from .comm import TpCollective, make_pcie_tp_comm
+from .comm import (
+    TpCollective,
+    make_pcie_tp_comm,
+    pcie_tp_comm_regime_key,
+    tp8_signal_layout,
+)
 
 
 _COMPILED: dict = {}
 
 
-def _select_fc2_tactic(tokens, config, sms):
+def _select_fc2_tactic(tokens, config, sms, world_size=4):
     rows, n, k, experts = (
         tokens * config.top_k,
         config.hidden_size,
@@ -40,6 +45,9 @@ def _select_fc2_tactic(tokens, config, sms):
         if groups[16] * 16 <= groups[8] * 8 and groups[16] * ceil_div(n, 128) >= sms
         else 8
     )
+    if world_size == 8:
+        width = next((w for w in (2048, 1024, 512) if w <= n), 512)
+        return bm, width
     columns = max(ceil_div(n * 128, k), ceil_div(sms, groups[bm]) * 128)
     width = next((w for w in (512, 1024, 2048) if w >= columns), 2048)
     for candidate in (512, 1024, 2048):
@@ -55,28 +63,80 @@ def _select_fc2_tactic(tokens, config, sms):
     return bm, width
 
 
-def _detect_tp4_switch_pairs(topologies):
-    if len(topologies) != 4:
+def _validate_single_host_topology(topologies, world_size):
+    """Validate complete single-host topology evidence and return (by_rank, uuids)."""
+    if len(topologies) != world_size:
         return None
     by_rank = {t.rank: t for t in topologies}
-    if set(by_rank.keys()) != {0, 1, 2, 3}:
+    if set(by_rank.keys()) != set(range(world_size)):
         return None
     if (
         any(not t.hostname for t in topologies)
         or len({t.hostname for t in topologies}) != 1
     ):
         return None
-    uuids = [by_rank[r].device_uuid for r in range(4)]
-    if any(not u for u in uuids) or len(set(uuids)) != 4:
+    uuids = [by_rank[r].device_uuid for r in range(world_size)]
+    if any(not u for u in uuids) or len(set(uuids)) != world_size:
         return None
+    for r in range(world_size):
+        t = by_rank[r]
+        if t.probe_error is not None or t.pair_errors or t.hostbridge_level is None:
+            return None
+        if any(uuids[p] not in t.peer_ancestors for p in range(world_size) if p != r):
+            return None
+    return by_rank, uuids
+
+
+def _detect_tp8_islands(topologies):
+    """Detect two symmetric 4-GPU PCIe islands under a single-host 8-GPU topology."""
+    validated = _validate_single_host_topology(topologies, 8)
+    if validated is None:
+        return None
+    by_rank, uuids = validated
+    hb_levels = {by_rank[r].hostbridge_level for r in range(8)}
+    if len(hb_levels) != 1:
+        return None
+    hb_level = next(iter(hb_levels))
+    all_levels = [
+        by_rank[r].peer_ancestors[uuids[p]]
+        for r in range(8)
+        for p in range(8)
+        if p != r
+    ]
+    sys_level = max(all_levels)
+    if sys_level < hb_level or min(all_levels) >= sys_level:
+        return None
+    islands = {}
+    for r in range(8):
+        t = by_rank[r]
+        same = tuple(
+            sorted(
+                [r]
+                + [
+                    p
+                    for p in range(8)
+                    if p != r and t.peer_ancestors[uuids[p]] < sys_level
+                ]
+            )
+        )
+        if len(same) != 4:
+            return None
+        islands[r] = same
+    unique = sorted(set(islands.values()))
+    if len(unique) != 2 or set(unique[0]) & set(unique[1]):
+        return None
+    return (*unique[0], *unique[1])
+
+
+def _detect_tp4_switch_pairs(topologies):
+    validated = _validate_single_host_topology(topologies, 4)
+    if validated is None:
+        return None
+    by_rank, uuids = validated
     partners = {}
     for r in range(4):
         t = by_rank[r]
         hb = t.hostbridge_level
-        if t.probe_error is not None or t.pair_errors or hb is None:
-            return None
-        if any(uuids[p] not in t.peer_ancestors for p in range(4) if p != r):
-            return None
         local = [p for p in range(4) if p != r and t.peer_ancestors[uuids[p]] < hb]
         if len(local) != 1:
             return None
@@ -124,7 +184,10 @@ class Nvfp4Fc2TpFusionWorkspace:
             props.multi_processor_count,
             f"sm_{props.major}{props.minor}",
         )
-        nbytes = 2 * self.world_size * self.capacity_packs * 16
+        data_bytes = 2 * self.world_size * self.capacity_packs * 16
+        signal_bytes = tp8_signal_layout()[2] if self.world_size == 8 else 0
+        nbytes = data_bytes + signal_bytes
+        self._ipc_nbytes = nbytes
         error, handle = None, None
         try:
             pointer = cudart.cudaMalloc(nbytes)
@@ -185,12 +248,23 @@ class Nvfp4Fc2TpFusionWorkspace:
             self.destroy()
             raise
         self.hier_order = None
-        if self.world_size == 4 and self.collective is TpCollective.ALL_REDUCE:
+        if (
+            self.world_size == 4 and self.collective is TpCollective.ALL_REDUCE
+        ) or self.world_size == 8:
             candidate = None
             try:
-                candidate = _detect_tp4_switch_pairs(
-                    collect_pcie_ipc_topology(group, device)
-                )
+                topo = collect_pcie_ipc_topology(group, device)
+                if self.world_size == 4:
+                    candidate = _detect_tp4_switch_pairs(topo)
+                else:
+                    candidate = _detect_tp8_islands(topo)
+                    # ReduceScatter owns logical_rank * owner_rows slices, so only
+                    # canonical 0..3 / 4..7 islands can use 4+4 without permuting shards.
+                    if (
+                        self.collective is TpCollective.REDUCE_SCATTER
+                        and candidate != tuple(range(8))
+                    ):
+                        candidate = None
             except Exception:
                 candidate = None
             agreed = [None] * self.world_size
@@ -203,7 +277,8 @@ class Nvfp4Fc2TpFusionWorkspace:
                 self.hier_order = candidate
         error = None
         try:
-            if self.hier_order is not None and self.hier_order != (0, 1, 2, 3):
+            canonical = tuple(range(self.world_size))
+            if self.hier_order is not None and self.hier_order != canonical:
                 self._comm_peer_ptrs = torch.tensor(
                     [pointers[r] for r in self.hier_order],
                     dtype=torch.int64,
@@ -286,7 +361,7 @@ class Nvfp4Fc2TpFusionWorkspace:
     def _aliases_ipc(self, tensor):
         start = tensor.data_ptr()
         end = start + tensor.numel() * tensor.element_size()
-        nbytes = 2 * self.world_size * self.capacity_packs * 16
+        nbytes = self._ipc_nbytes
         return tensor.numel() and any(
             p < end and start < p + nbytes
             for p in [self._export, *self._opened.values()]
@@ -371,7 +446,14 @@ class Nvfp4Fc2TpFusionWorkspace:
     def _arguments(self, weights, bucket, plan, shared, out):
         bm, width = plan["fc2"]["bm"], plan["fc2"]["release_columns"]
         hier = self.hier_order is not None
-        op_key = bm, width, hier
+        band_bytes = 2 * bucket.tokens * min(width, self.hidden_size)
+        regime = pcie_tp_comm_regime_key(
+            self.world_size,
+            collective=self.collective,
+            hierarchical=hier,
+            band_bytes=band_bytes,
+        )
+        op_key = bm, width, regime
         if op_key not in self._ops:
             cfg = make_cfg(
                 (bm, 128, 128), 4, width, self.config.enable_pdl, self.world_size
@@ -382,7 +464,8 @@ class Nvfp4Fc2TpFusionWorkspace:
                 self.world_size,
                 collective=self.collective,
                 num_warps=cfg.WARPS_PER_WG,
-                hier_2x2=hier,
+                hierarchical=hier,
+                band_bytes=band_bytes,
             )
             self._ops[op_key] = CuteDslSm120MoeNvfp4Fc2TpFusion(
                 cfg,

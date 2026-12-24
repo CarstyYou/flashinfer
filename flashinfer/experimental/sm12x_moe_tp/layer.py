@@ -66,9 +66,9 @@ class Sm12xMoETpLayer:
                 }
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("construct the layer outside CUDA Graph capture")
-                if self.world_size not in (2, 4) or self.rank < 0:
+                if self.world_size not in (2, 4, 8) or self.rank < 0:
                     raise ValueError(
-                        "SM120 TP MoE requires a two- or four-rank TP group"
+                        "SM120 TP MoE requires a two-, four-, or eight-rank TP group"
                     )
                 props = torch.cuda.get_device_properties(selected)
                 if (props.major, props.minor) != (12, 0):
@@ -156,7 +156,9 @@ class Sm12xMoETpLayer:
             num_sms=self.num_sms,
             activation=cfg.activation.type,
         )
-        bm, width = _select_fc2_tactic(tokens, cfg, self.num_sms)
+        bm, width = _select_fc2_tactic(
+            tokens, cfg, self.num_sms, world_size=self.world_size
+        )
         return {
             "version": 1,
             "kind": "tp",
