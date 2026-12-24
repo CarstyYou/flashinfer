@@ -370,6 +370,7 @@ def test_detect_tp8_islands_and_tactic_pure():
         CuteDslSm120PcieReduceScatterTp8Hier,
         TpCollective,
         make_pcie_tp_comm,
+        pcie_tp_comm_regime_key,
     )
     from flashinfer.experimental.sm12x_moe_tp.kernels.fc2_tp_fusion import (
         _detect_tp8_islands,
@@ -444,6 +445,37 @@ def test_detect_tp8_islands_and_tactic_pure():
         ),
         CuteDslSm120PcieReduceScatterTp8Hier,
     )
+    rs_small = make_pcie_tp_comm(
+        110,
+        2048,
+        8,
+        collective=TpCollective.REDUCE_SCATTER,
+        hierarchical=True,
+        band_bytes=64 * 1024,
+    )
+    rs_mid = make_pcie_tp_comm(
+        110,
+        2048,
+        8,
+        collective=TpCollective.REDUCE_SCATTER,
+        hierarchical=True,
+        band_bytes=64 * 1024 + 1,
+    )
+    assert rs_small.barrier_sc is False
+    assert rs_mid.barrier_sc is True
+    assert rs_small.cache_key != rs_mid.cache_key
+    assert pcie_tp_comm_regime_key(
+        8,
+        collective=TpCollective.REDUCE_SCATTER,
+        hierarchical=True,
+        band_bytes=64 * 1024,
+    ) == (True, "nofence")
+    assert pcie_tp_comm_regime_key(
+        8,
+        collective=TpCollective.REDUCE_SCATTER,
+        hierarchical=True,
+        band_bytes=1024 * 1024,
+    ) == (True, "sc")
     assert isinstance(
         make_pcie_tp_comm(
             110, 2048, 8, collective=TpCollective.REDUCE_SCATTER, hierarchical=False
