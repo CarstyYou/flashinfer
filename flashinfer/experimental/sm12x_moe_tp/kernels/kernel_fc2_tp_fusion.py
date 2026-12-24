@@ -38,7 +38,7 @@ REG_PROD_BY_TACTIC = {
     (bm, 128, width, world_size): 88
     for bm in (8, 16)
     for width in RELEASE_COLUMNS
-    for world_size in (2, 4)
+    for world_size in (2, 4, 8)
 }
 
 
@@ -49,7 +49,7 @@ def make_cfg(
     enable_pdl=False,
     world_size=4,
 ):
-    assert type(world_size) is int and world_size in (2, 4)
+    assert type(world_size) is int and world_size in (2, 4, 8)
     assert (
         tuple(tile) in ((8, 128, 128), (16, 128, 128))
         and ab_stage == 4

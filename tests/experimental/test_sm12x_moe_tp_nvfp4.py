@@ -22,8 +22,9 @@ def group():
     if not torch.cuda.is_available() or int(os.environ.get("WORLD_SIZE", "1")) not in (
         2,
         4,
+        8,
     ):
-        pytest.skip("requires torchrun with two or four SM120 GPUs")
+        pytest.skip("requires torchrun with two, four, or eight SM120 GPUs")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires SM120")
@@ -69,10 +70,20 @@ def _check(layer, data, output, shared, *, factor=1.0):
     parts = [torch.empty_like(partial) for _ in range(layer.world_size)]
     dist.all_gather(parts, partial, group=layer.group)
     if workspace.hier_order is not None:
-        a0, a1, b0, b1 = workspace.hier_order
-        expected = (
-            (parts[a0] + parts[a1]).bfloat16() + (parts[b0] + parts[b1]).bfloat16()
-        ).bfloat16()
+        if layer.world_size == 4:
+            a0, a1, b0, b1 = workspace.hier_order
+            expected = (
+                (parts[a0] + parts[a1]).bfloat16() + (parts[b0] + parts[b1]).bfloat16()
+            ).bfloat16()
+        else:
+            order = workspace.hier_order
+            isl0 = parts[order[0]]
+            for r in order[1:4]:
+                isl0 = (isl0 + parts[r]).bfloat16()
+            isl1 = parts[order[4]]
+            for r in order[5:8]:
+                isl1 = (isl1 + parts[r]).bfloat16()
+            expected = (isl0 + isl1).bfloat16()
     else:
         expected = parts[0]
         for value in parts[1:]:
@@ -91,7 +102,8 @@ def _check(layer, data, output, shared, *, factor=1.0):
     assert torch.equal(output, expected), (
         (output.float() - expected.float()).abs().max().item()
     )
-    assert torch.count_nonzero(workspace._local_ipc).item() == 0
+    if layer.world_size in (2, 4):
+        assert torch.count_nonzero(workspace._local_ipc).item() == 0
     dist.barrier(group=layer.group)
 
 
@@ -248,7 +260,11 @@ def test_tuner_managed_cache(group, tmp_path, monkeypatch, layout):
 
 def test_tuner_explicit_group_and_subgroups(group):
     world, rank = dist.get_world_size(group), dist.get_rank(group)
-    partitions = [list(range(world))] if world == 2 else [[0, 1], [2, 3]]
+    partitions = (
+        [list(range(world))]
+        if world == 2
+        else [list(range(i, i + 2)) for i in range(0, world, 2)]
+    )
     groups = [
         (
             ranks,
@@ -831,7 +847,8 @@ def test_sharded_mixed_tokens_double_buffer_safety(group):
                 assert calc_diff(actual[:valid], exp[:valid]) < 2e-3
             if valid < owner_rows:
                 assert torch.count_nonzero(actual[valid:]).item() == 0
-        assert torch.count_nonzero(layer._workspace._local_ipc).item() == 0
+        if world in (2, 4):
+            assert torch.count_nonzero(layer._workspace._local_ipc).item() == 0
 
 
 def test_replicated_hier_2x2_mixed_tokens(group):
@@ -920,3 +937,134 @@ def test_replicated_tp4_fallback_two_shot(group, monkeypatch):
             for r_i in range(1, world):
                 assert torch.equal(gathered[0], gathered[r_i])
         assert torch.count_nonzero(layer._workspace._local_ipc).item() == 0
+
+
+@pytest.mark.parametrize("layout", ("replicated", "sharded"))
+def test_tp8_fallback_flat(group, monkeypatch, layout):
+    """Exercise topology-agnostic TP8 flat fallback for both AR and RS."""
+    if dist.get_world_size(group) != 8:
+        pytest.skip("TP8 flat fallback test")
+    from flashinfer.experimental.sm12x_moe_tp.kernels import fc2_tp_fusion
+
+    monkeypatch.setattr(fc2_tp_fusion, "_detect_tp8_islands", lambda topo: None)
+    seq = (64, 49, 17, 9, 8, 7, 1, 32, 64, 1)
+    base, weights = _fixture(64, ReLU2(), 1024)
+    world = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    cfg = Sm12xMoETpConfig(
+        4, 1024, 256, 2, 64, activation=ReLU2(), output_layout=layout
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        assert layer._workspace.hier_order is None
+        for t in sorted(set(seq)):
+            layer.warmup(t, with_shared=False)
+        outputs = []
+        for idx, t in enumerate(seq * 2):
+            if (idx % world) == rank:
+                torch.cuda._sleep(500_000)
+            out = layer.forward(
+                base.x[:t].contiguous(),
+                base.ids[:t].contiguous(),
+                base.router_weights[:t].contiguous(),
+            ).clone()
+            routed = layer._workspace.routed[:t].clone()
+            outputs.append((t, out, routed))
+        torch.cuda.synchronize()
+        for t, actual, routed in outputs:
+            if t == 64:
+                assert calc_diff(routed, base.reference) < 2e-3
+            routed_parts = [torch.empty_like(routed) for _ in range(world)]
+            dist.all_gather(routed_parts, routed, group=group)
+            isl0 = routed_parts[0]
+            for r_i in range(1, 4):
+                isl0 = (isl0 + routed_parts[r_i]).bfloat16()
+            isl1 = routed_parts[4]
+            for r_i in range(5, 8):
+                isl1 = (isl1 + routed_parts[r_i]).bfloat16()
+            expected = (isl0 + isl1).bfloat16()
+            if layout == "replicated":
+                assert torch.equal(actual, expected)
+                gathered = [torch.empty_like(actual) for _ in range(world)]
+                dist.all_gather(gathered, actual, group=group)
+                for r_i in range(1, world):
+                    assert torch.equal(gathered[0], gathered[r_i])
+            else:
+                owner_rows = actual.shape[0]
+                valid = max(0, min(owner_rows, t - rank * owner_rows))
+                if valid > 0:
+                    exp = expected[rank * owner_rows : rank * owner_rows + valid]
+                    assert torch.equal(actual[:valid], exp)
+                if valid < owner_rows:
+                    assert (
+                        torch.count_nonzero(actual[valid:].view(torch.int16)).item()
+                        == 0
+                    )
+
+
+def test_tp8_ar_5d_mixed_regimes(group):
+    """Exercise all 3 TP8 4+4 AR regimes (nofence c16, sc c16, ring_sync c8) on one workspace."""
+    if dist.get_world_size(group) != 8:
+        pytest.skip("TP8 5D AR regime test")
+    seq = (8, 256, 16, 128, 1, 256, 32, 8)
+    base, weights = _fixture(256, ReLU2(), 2048)
+    world = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    cfg = Sm12xMoETpConfig(
+        4, 2048, 256, 2, 256, activation=ReLU2(), output_layout="replicated"
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        if layer._workspace.hier_order is None:
+            pytest.skip("requires 4+4 PCIe island topology")
+        for t in sorted(set(seq)):
+            layer.warmup(t, with_shared=False)
+        outputs = []
+        for idx, t in enumerate(seq * 2):
+            if (idx % world) == rank:
+                torch.cuda._sleep(500_000)
+            out = layer.forward(
+                base.x[:t].contiguous(),
+                base.ids[:t].contiguous(),
+                base.router_weights[:t].contiguous(),
+            ).clone()
+            routed = layer._workspace.routed[:t].clone()
+            outputs.append((t, out, routed))
+        torch.cuda.synchronize()
+        order = layer._workspace.hier_order
+        for t, actual, routed in outputs:
+            if t == 256:
+                assert calc_diff(routed, base.reference) < 2e-3
+            routed_parts = [torch.empty_like(routed) for _ in range(world)]
+            dist.all_gather(routed_parts, routed, group=group)
+            isl0 = routed_parts[order[0]]
+            for r_i in order[1:4]:
+                isl0 = (isl0 + routed_parts[r_i]).bfloat16()
+            isl1 = routed_parts[order[4]]
+            for r_i in order[5:8]:
+                isl1 = (isl1 + routed_parts[r_i]).bfloat16()
+            expected = (isl0 + isl1).bfloat16()
+            assert torch.equal(actual, expected)
+            gathered = [torch.empty_like(actual) for _ in range(world)]
+            dist.all_gather(gathered, actual, group=group)
+            for r_i in range(1, world):
+                assert torch.equal(gathered[0], gathered[r_i])
+
+        # Cross-regime CUDA Graph capture & alternating replay (c16 nofence <-> c8 ring_sync).
+        graphs = {}
+        for t in (8, 256):
+            g_x = base.x[:t].contiguous()
+            g_ids = base.ids[:t].contiguous()
+            g_rw = base.router_weights[:t].contiguous()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                g_out = layer.forward(g_x, g_ids, g_rw)
+            graphs[t] = (g, g_out)
+        for t in (8, 256, 8, 256):
+            g, g_out = graphs[t]
+            g_out.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize()
+            assert not torch.isnan(g_out).any().item()
+            gathered = [torch.empty_like(g_out) for _ in range(world)]
+            dist.all_gather(gathered, g_out, group=group)
+            for r_i in range(1, world):
+                assert torch.equal(gathered[0], gathered[r_i])

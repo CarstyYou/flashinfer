@@ -10,11 +10,12 @@ from cutlass.cutlass_dsl import T
 
 
 @dsl_user_op
-def gmem_to_rmem(address, *, loc=None, ip=None):
+def gmem_to_rmem(address, *, volatile=True, loc=None, ip=None):
+    op = "ld.volatile.global.v4.b32" if volatile else "ld.global.v4.b32"
     value = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [address.ir_value()],
-        "ld.volatile.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        f"{op} {{$0, $1, $2, $3}}, [$4];",
         "=r,=r,=r,=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -114,13 +115,103 @@ def add_completion(pointer, *, loc=None, ip=None):
 
 
 IPC_BAR_ID = 4
+TP8_FLAG_STRIDE_WORDS = 32  # 128B cache-line spacing per (slot, block, sender) flag
+TP8_MAX_IPC_BLOCKS = 128
+TP8_DEFAULT_MAX_CTAS = 16
+
+
+def tp8_signal_layout(max_blocks=TP8_MAX_IPC_BLOCKS, world_size=8):
+    """Return (counter_words, flag_base_word, signal_bytes) appended after TP8 data slab."""
+    counter_words = max_blocks * world_size
+    flag_base_word = counter_words
+    flag_words = 2 * max_blocks * world_size * TP8_FLAG_STRIDE_WORDS
+    total_words = flag_base_word + flag_words
+    signal_bytes = ((total_words * 4 + 255) // 256) * 256
+    return counter_words, flag_base_word, signal_bytes
+
+
+@dsl_user_op
+def fence_sc_sys(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.sc.sys;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_global_u32(address, *, loc=None, ip=None):
+    value = llvm.inline_asm(
+        T.i32(),
+        [address.ir_value()],
+        "ld.global.u32 $0, [$1];",
+        "=r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(value)
+
+
+@dsl_user_op
+def st_global_u32(address, value, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), value.ir_value()],
+        "st.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_release_sys_u32(address, value, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), value.ir_value()],
+        "st.release.sys.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_acquire_sys_u32(address, *, loc=None, ip=None):
+    value = llvm.inline_asm(
+        T.i32(),
+        [address.ir_value()],
+        "ld.acquire.sys.global.u32 $0, [$1];",
+        "=r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(value)
 
 
 class CuteDslSm120PcieIpcBase:
     """Shared pack/band wire-protocol primitives for SM120 PCIe IPC collectives."""
 
     def __init__(self, grid_x, release_columns, world_size=4, *, num_warps=4):
-        assert type(world_size) is int and world_size in (2, 4)
+        assert type(world_size) is int and world_size in (2, 4, 8)
         assert num_warps >= 1 and (num_warps & (num_warps - 1)) == 0
         assert release_columns % 8 == 0
         release_packs = release_columns // 8
@@ -132,6 +223,7 @@ class CuteDslSm120PcieIpcBase:
         self.release_packs_shift = release_packs.bit_length() - 1
         self.release_packs_mask = release_packs - 1
         self.ipc_threads = num_warps * cute.arch.WARP_SIZE
+        _, self.tp8_flag_base_word, _ = tp8_signal_layout(TP8_MAX_IPC_BLOCKS, 8)
 
     def __call__(self, routed, shared, output, peers, ready, epoch, rank_stride, rank):
         raise NotImplementedError
@@ -279,6 +371,91 @@ class CuteDslSm120PcieIpcBase:
                     self_ipc_stage + i64(src) * rank_stride_bytes + ipc_ofs
                 )
             if cutlass.const_expr(src == 0):
+                l0, l1, l2, l3 = p0, p1, p2, p3
+            else:
+                l0, l1, l2, l3 = self._add_pack(l0, l1, l2, l3, p0, p1, p2, p3)
+        return l0, l1, l2, l3
+
+    @cute.jit
+    def _cta_barrier(self):
+        if cutlass.const_expr(self.num_warps > 1):
+            cute.arch.barrier(barrier_id=IPC_BAR_ID, number_of_threads=self.ipc_threads)
+        else:
+            cute.arch.sync_warp()
+
+    @cute.jit
+    def _load_local_sum_cached(self, routed_base, shared_base, byte_ofs):
+        r0, r1, r2, r3 = gmem_to_rmem(routed_base + byte_ofs, volatile=False)
+        h0, h1, h2, h3 = gmem_to_rmem(shared_base + byte_ofs, volatile=False)
+        return self._add_pack(r0, r1, r2, r3, h0, h1, h2, h3)
+
+    @cute.jit
+    def _block_mask_barrier(
+        self,
+        peers,
+        rank_stride,
+        rank,
+        bidx,
+        ipc_tid,
+        participant_mask,
+        fence_before_release=True,
+    ):
+        """CTA-scoped monotonic u32 flag rendezvous across TP8 ranks in participant_mask."""
+        assert self.world_size == 8
+        i32, i64 = cutlass.Int32, cutlass.Int64
+        self._cta_barrier()
+        if ipc_tid < i32(8):
+            peer = ipc_tid
+            if ((participant_mask >> peer) & i32(1)) != i32(0) and peer != rank:
+                if cutlass.const_expr(fence_before_release):
+                    fence_sc_sys()
+                signal_ofs = rank_stride * i64(256)  # 2 * 8 * rank_stride * 16B
+                self_sig = peers[rank].to(i64) + signal_ofs
+                counter_addr = self_sig + (bidx * i32(8) + peer).to(i64) * i64(4)
+                val = ld_global_u32(counter_addr) + i32(1)
+                st_global_u32(counter_addr, val)
+                flag_slot = val & i32(1)
+                base_idx = (flag_slot * i32(TP8_MAX_IPC_BLOCKS) + bidx) * i32(8)
+                write_ofs = (
+                    i64(self.tp8_flag_base_word)
+                    + (base_idx + rank).to(i64) * i64(TP8_FLAG_STRIDE_WORDS)
+                ) * i64(4)
+                st_release_sys_u32(peers[peer].to(i64) + signal_ofs + write_ofs, val)
+                read_ofs = (
+                    i64(self.tp8_flag_base_word)
+                    + (base_idx + peer).to(i64) * i64(TP8_FLAG_STRIDE_WORDS)
+                ) * i64(4)
+                read_addr = self_sig + read_ofs
+                obs = ld_acquire_sys_u32(read_addr)
+                while (obs - val) < i32(0):
+                    obs = ld_acquire_sys_u32(read_addr)
+        self._cta_barrier()
+
+    @cute.jit
+    def _reduce_island_4(
+        self,
+        routed_base,
+        shared_base,
+        self_ipc_stage,
+        rank_stride_bytes,
+        island_base,
+        rank,
+        global_ofs,
+    ):
+        i32, i64 = cutlass.Int32, cutlass.Int64
+        l0, l1, l2, l3 = i32(0), i32(0), i32(0), i32(0)
+        for idx in cutlass.range(0, 4):
+            src = island_base + idx
+            p0, p1, p2, p3 = i32(0), i32(0), i32(0), i32(0)
+            if rank == src:
+                p0, p1, p2, p3 = self._load_local_sum_cached(
+                    routed_base, shared_base, global_ofs
+                )
+            else:
+                p0, p1, p2, p3 = gmem_to_rmem(
+                    self_ipc_stage + src.to(i64) * rank_stride_bytes + global_ofs
+                )
+            if idx == i32(0):
                 l0, l1, l2, l3 = p0, p1, p2, p3
             else:
                 l0, l1, l2, l3 = self._add_pack(l0, l1, l2, l3, p0, p1, p2, p3)
