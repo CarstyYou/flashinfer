@@ -24,6 +24,7 @@ from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import (
 )
 
 FC2_PREP_BLOCK = 2048
+DIRECT_BLOCK_K = 256
 
 
 def _prepare_args(fc2_workspace, tokens):
@@ -641,7 +642,7 @@ def quantize_q0_route_prepare(
     core._route_meta(ids, weights, experts, q0_workspace, q0_workspace.scale_out)
     hidden = x.shape[1]
     tokens = int(x.shape[0])
-    num_k_blocks = ceil_div(hidden, core.DIRECT_BLOCK_K)
+    num_k_blocks = ceil_div(hidden, DIRECT_BLOCK_K)
     q0_grid = tokens * num_k_blocks
     prep_args = _prepare_args(fc2_workspace, tokens)
     prep_grid = ceil_div(tokens * fc2_workspace.hidden_size, FC2_PREP_BLOCK)
@@ -663,7 +664,7 @@ def quantize_q0_route_prepare(
         fc2_wc,
         hidden,
         ids.shape[1],
-        core.DIRECT_BLOCK_K,
+        DIRECT_BLOCK_K,
         core.GRAN_K,
         q0_workspace.scale_out.shape[1],
         x.stride(0),
