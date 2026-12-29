@@ -1068,3 +1068,47 @@ def test_tp8_ar_5d_mixed_regimes(group):
             dist.all_gather(gathered, g_out, group=group)
             for r_i in range(1, world):
                 assert torch.equal(gathered[0], gathered[r_i])
+
+
+@pytest.mark.parametrize("tokens", (8, 64))
+def test_per_expert_w2_input_global_scale(group, tokens):
+    activation = SwiGLU(limit=10.0)
+    data, base_weights = _fixture(tokens, activation)
+    experts = data.w2.shape[0]
+    g1_per_expert = (
+        data.g1.item()
+        * torch.tensor(
+            [0.15, 0.45, 1.4, 3.0][:experts],
+            device=data.x.device,
+            dtype=torch.float32,
+        )
+    ).contiguous()
+    cfg = Sm12xMoETpConfig(
+        num_experts=experts,
+        hidden_size=data.x.shape[1],
+        local_intermediate_size=data.w2.shape[2] * 2,
+        top_k=data.ids.shape[1],
+        max_total_tokens=tokens,
+        activation=activation,
+        plan=_fixed_plan(data),
+    )
+    # Build ground truth by running each expert alone with its scalar scale,
+    # then verifying the single per-expert [E] call reproduces the exact sum.
+    expected_routed = torch.zeros_like(data.x, dtype=torch.float32)
+    for e in range(experts):
+        w_e = dict(
+            base_weights, w2_input_global_scale=g1_per_expert[e : e + 1].contiguous()
+        )
+        ids_e = torch.where(data.ids == e, data.ids, torch.full_like(data.ids, -1))
+        with Sm12xMoETpLayer(group, cfg, w_e) as layer_e:
+            layer_e.warmup(tokens, with_shared=False)
+            layer_e.forward(data.x, ids_e, data.router_weights)
+            torch.cuda.synchronize()
+            expected_routed += layer_e._workspace.routed[:tokens].float()
+    data.reference = expected_routed.bfloat16()
+    weights = dict(base_weights, w2_input_global_scale=g1_per_expert)
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(tokens, with_shared=False)
+        out = layer.forward(data.x, data.ids, data.router_weights)
+        torch.cuda.synchronize()
+        _check(layer, data, out, None)

@@ -172,19 +172,29 @@ def _canonical_weights(weights, config, device):
     for name in ("w1", "w2", "w1_scale", "w2_scale"):
         if tensors[name].data_ptr() % 16:
             raise ValueError(f"{name} must be 16-byte aligned")
-    for name in ("w1_input_global_scale", "w2_input_global_scale"):
+    for name, allow_per_expert in (
+        ("w1_input_global_scale", False),
+        ("w2_input_global_scale", True),
+    ):
         value = view.get(name)
         if value is not None:
             if (
                 not isinstance(value, torch.Tensor)
                 or value.device != device
                 or value.dtype is not torch.float32
-                or value.numel() != 1
+                or not (
+                    value.numel() == 1
+                    or (allow_per_expert and tuple(value.shape) == (experts,))
+                )
                 or not value.is_contiguous()
             ):
-                raise ValueError(
-                    f"{name} must be a contiguous one-element FP32 tensor on {device}"
+                want = (
+                    f"one-element or ({experts},) FP32 tensor"
+                    if allow_per_expert
+                    else "one-element FP32 tensor"
                 )
-            value = value.view(1)
+                raise ValueError(f"{name} must be a contiguous {want} on {device}")
+            if value.numel() == 1:
+                value = value.view(1)
         tensors[name] = value
     return tensors

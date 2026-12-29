@@ -27,8 +27,9 @@ layer.destroy()
 ```
 
 `prepared_weights` is a prepared `SM12xNvfp4Config` tensor dict or an existing
-`MoEWeightPack` native view. Weight global scales are FP32 `[E]`; input global
-scales are FP32 `[1]`. Canonical W1 uses `[gate, up]`. Scale-factor storage is
+`MoEWeightPack` native view. Weight global scales are FP32 `[E]`;
+`w1_input_global_scale` is FP32 `[1]`, and `w2_input_global_scale` is FP32 `[1]`
+or `[E]`. Canonical W1 uses `[gate, up]`. Scale-factor storage is
 128x4 swizzled E4M3, accepted as FP8 or raw uint8 bits. Weights are borrowed.
 SwiGLU (including limit), SiTU, and ReLU2 are supported.
 Routed Q0 uses precise round-to-nearest division before FP4 conversion.

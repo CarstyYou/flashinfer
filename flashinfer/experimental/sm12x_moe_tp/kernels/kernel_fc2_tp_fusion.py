@@ -747,9 +747,10 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
                 )
                 acc.store(
                     acc.load()
-                    * (weight_global_scale[tile.group] / input_global_scale[0]).to(
-                        cutlass.Float32
-                    )
+                    * (
+                        weight_global_scale[tile.group]
+                        / moe_epilogue.read_expert_scale(input_global_scale, tile.group)
+                    ).to(cutlass.Float32)
                 )
                 moe_epilogue.store_wg_scatter_swap(
                     acc,

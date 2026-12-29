@@ -194,6 +194,36 @@ def test_weight_views_preserve_storage(activation):
     wrong["w1_global_scale"] = torch.ones((4, 2))
     with pytest.raises(ValueError):
         _canonical_weights(wrong, cfg, torch.device("cpu"))
+    per_expert = deepcopy(weights)
+    per_expert["w1_input_global_scale"] = torch.tensor([2.0], dtype=torch.float32)
+    per_expert["w2_input_global_scale"] = torch.arange(
+        1, cfg.num_experts + 1, dtype=torch.float32
+    )
+    resolved = _canonical_weights(per_expert, cfg, torch.device("cpu"))
+    assert tuple(resolved["w1_input_global_scale"].shape) == (1,)
+    assert tuple(resolved["w2_input_global_scale"].shape) == (cfg.num_experts,)
+    bad_w1 = deepcopy(per_expert)
+    bad_w1["w1_input_global_scale"] = torch.ones(
+        (cfg.num_experts,), dtype=torch.float32
+    )
+    with pytest.raises(ValueError, match="w1_input_global_scale"):
+        _canonical_weights(bad_w1, cfg, torch.device("cpu"))
+    bad_w2 = deepcopy(per_expert)
+    bad_w2["w2_input_global_scale"] = torch.ones(
+        (cfg.num_experts + 1,), dtype=torch.float32
+    )
+    with pytest.raises(ValueError, match="w2_input_global_scale"):
+        _canonical_weights(bad_w2, cfg, torch.device("cpu"))
+    bad_non_tensor = deepcopy(per_expert)
+    bad_non_tensor["w2_input_global_scale"] = 1.0
+    with pytest.raises(ValueError, match="w2_input_global_scale"):
+        _canonical_weights(bad_non_tensor, cfg, torch.device("cpu"))
+    bad_strided = deepcopy(per_expert)
+    bad_strided["w2_input_global_scale"] = torch.arange(
+        2 * cfg.num_experts, dtype=torch.float32
+    )[::2]
+    with pytest.raises(ValueError, match="w2_input_global_scale"):
+        _canonical_weights(bad_strided, cfg, torch.device("cpu"))
 
 
 @pytest.mark.parametrize(
