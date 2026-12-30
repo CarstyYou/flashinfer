@@ -92,9 +92,7 @@ def make_a_sfa_partitions(
     sA,
     sSFA,
     tile_mnk,
-    tile,
     sfa_tile_m,
-    sfa_tiles_per_block,
 ):
     cta_layout = cute.make_layout(1)
     gA_mkl = cute.local_tile(
@@ -117,20 +115,11 @@ def make_a_sfa_partitions(
         cute.group_modes(sSFA, 0, 2),
         cute.group_modes(gSFA_mkl, 0, 2),
     )
-    if cutlass.const_expr(sfa_tiles_per_block == 1):
-        sfa_m_block = tile.m_block
-    elif cutlass.const_expr(sfa_tiles_per_block == 2):
-        sfa_m_block = tile.m_block >> 1
-    elif cutlass.const_expr(sfa_tiles_per_block == 4):
-        sfa_m_block = tile.m_block >> 2
-    else:
-        sfa_m_block = tile.m_block >> 3
     return (
         tAsA,
         tAgA,
         cute.filter_zeros(tAsSFA),
         cute.filter_zeros(tAgSFA),
-        sfa_m_block,
     )
 
 
@@ -554,6 +543,10 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
 
         if warp_idx == 0:
             with cute.arch.elect_one():
+                cpasync.prefetch_descriptor(tma_atom_a)
+                cpasync.prefetch_descriptor(tma_atom_b)
+                cpasync.prefetch_descriptor(tma_atom_sfa)
+                cpasync.prefetch_descriptor(tma_atom_sfb)
                 for s in cutlass.range_constexpr(cfg.ab_stage):
                     cute.arch.mbarrier_init(a_full + s, 1)
                     cute.arch.mbarrier_init(a_empty + s, self.mma_threads)
@@ -611,19 +604,25 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
                 wstage, wphase = i32(0), i32(1)
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                 tile = cons.get_next_tile(sWork, sfull, sempty)
+                tAsA, tAgA, tAsSFA, tAgSFA = make_a_sfa_partitions(
+                    tma_atom_a,
+                    tma_atom_sfa,
+                    tma_tensor_a,
+                    tma_tensor_sfa,
+                    sA,
+                    sSFA,
+                    cfg.TILE,
+                    sfa_tile_m,
+                )
                 while tile.valid != i32(0):
-                    tAsA, tAgA, tAsSFA, tAgSFA, sfa_m_block = make_a_sfa_partitions(
-                        tma_atom_a,
-                        tma_atom_sfa,
-                        tma_tensor_a,
-                        tma_tensor_sfa,
-                        sA,
-                        sSFA,
-                        cfg.TILE,
-                        tile,
-                        sfa_tile_m,
-                        sfa_tiles_per_block,
-                    )
+                    if cutlass.const_expr(sfa_tiles_per_block == 1):
+                        sfa_m_block = tile.m_block
+                    elif cutlass.const_expr(sfa_tiles_per_block == 2):
+                        sfa_m_block = tile.m_block >> 1
+                    elif cutlass.const_expr(sfa_tiles_per_block == 4):
+                        sfa_m_block = tile.m_block >> 2
+                    else:
+                        sfa_m_block = tile.m_block >> 3
                     wstage, wphase = copy_a_sfa(
                         tma_atom_a,
                         tma_atom_sfa,
@@ -697,6 +696,7 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
             cute.arch.setmaxregister_increase(self.reg_math)
             thr_r2s = tiled_r2s.get_slice(tidx)
             thr_s2r = tiled_s2r.get_slice(tidx)
+            evict_last_policy = moe_epilogue.create_l2_evict_last_policy()
             rstage, rphase = i32(0), i32(0)
             linear = bidx
             cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
@@ -771,6 +771,7 @@ class CuteDslSm120MoeNvfp4Fc2TpFusion:
                     tidx,
                     cfg.epi.num_store_threads,
                     evict_last=True,
+                    evict_last_policy=evict_last_policy,
                 )
                 linear, band, participants, band_done = (
                     moe_scheduler.MoeColumnTileScheduler.get_band_completion(
