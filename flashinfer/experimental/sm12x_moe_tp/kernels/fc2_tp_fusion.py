@@ -562,6 +562,11 @@ class Nvfp4Fc2TpFusionWorkspace:
                 gather=bucket.gather,
                 **activation,
             )
+            work_cnt = (
+                torch.zeros((1,), dtype=torch.int32, device=self.device)
+                if not fc1.is_swapab(op.tile) and bucket.fc1_work[0] is None
+                else None
+            )
             sample = fc1.make_args(
                 bucket.q0,
                 bucket.sf0,
@@ -578,6 +583,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 token_map=bucket.meta.token_map if bucket.gather else None,
                 worklist=bucket.fc1_work[0],
                 workcount=bucket.fc1_work[1],
+                work_cnt=work_cnt,
             )
             fc1.compiled_kernel(
                 sample,
