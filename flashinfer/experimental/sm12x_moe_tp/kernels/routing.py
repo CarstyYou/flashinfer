@@ -33,6 +33,7 @@ def _prepare_args(fc2_workspace, tokens):
         fc2_workspace.completed,
         fc2_workspace.ready,
         fc2_workspace.epoch,
+        fc2_workspace.fc1_work_cnt,
         tokens * fc2_workspace.hidden_size,
         fc2_workspace.ready.numel(),
         FC2_PREP_BLOCK,
@@ -45,6 +46,7 @@ def _prepare_fc2_state(
     completed,
     ready,
     epoch,
+    fc1_work_cnt,
     numel: tl.constexpr,
     flags: tl.constexpr,
     block: tl.constexpr,
@@ -59,6 +61,7 @@ def _prepare_fc2_state(
             flag = begin + tl.arange(0, block)
             tl.store(ready + flag, previous, mask=flag < flags)
         tl.store(epoch + 3, tl.load(epoch + 2) + 1)
+        tl.store(fc1_work_cnt, 0)
 
 
 @triton.jit
@@ -67,6 +70,7 @@ def _worklist_fc2_kernel(
     completed,
     ready,
     epoch,
+    fc1_work_cnt,
     numel: tl.constexpr,
     flags: tl.constexpr,
     block: tl.constexpr,
@@ -82,7 +86,9 @@ def _worklist_fc2_kernel(
         _worklist_kernel(
             offsets, worklist, workcount, num_experts, capacity, bm, block_e
         )
-    _prepare_fc2_state(routed, completed, ready, epoch, numel, flags, block)
+    _prepare_fc2_state(
+        routed, completed, ready, epoch, fc1_work_cnt, numel, flags, block
+    )
 
 
 @triton.jit
@@ -97,6 +103,7 @@ def _quantize_q0_route_fc2_kernel(
     completed,
     ready,
     epoch,
+    fc1_work_cnt,
     offsets,
     fc1_worklist,
     fc1_workcount,
@@ -184,7 +191,9 @@ def _quantize_q0_route_fc2_kernel(
             tl.store(scale_out_fp8 + sf_index, sf, mask=sf_valid & route_valid)
 
     if do_prepare:
-        _prepare_fc2_state(routed, completed, ready, epoch, numel, flags, prep_block)
+        _prepare_fc2_state(
+            routed, completed, ready, epoch, fc1_work_cnt, numel, flags, prep_block
+        )
         if pid == 0:
             _worklist_kernel(
                 offsets,
@@ -216,6 +225,7 @@ def _route_assign_fc2_kernel(
     completed,
     ready,
     epoch,
+    fc1_work_cnt,
     numel: tl.constexpr,
     flags: tl.constexpr,
     block: tl.constexpr,
@@ -268,7 +278,9 @@ def _route_assign_fc2_kernel(
                 fc2_bm,
                 block_e,
             )
-    _prepare_fc2_state(routed, completed, ready, epoch, numel, flags, block)
+    _prepare_fc2_state(
+        routed, completed, ready, epoch, fc1_work_cnt, numel, flags, block
+    )
 
 
 @triton.jit
@@ -277,6 +289,7 @@ def _route_assign_decode_fc2_kernel(
     completed,
     ready,
     epoch,
+    fc1_work_cnt,
     numel: tl.constexpr,
     flags: tl.constexpr,
     block: tl.constexpr,
@@ -354,7 +367,9 @@ def _route_assign_decode_fc2_kernel(
                     fc2_bm,
                     fc2_cap,
                 )
-    _prepare_fc2_state(routed, completed, ready, epoch, numel, flags, block)
+    _prepare_fc2_state(
+        routed, completed, ready, epoch, fc1_work_cnt, numel, flags, block
+    )
 
 
 def _route_meta_with_prepare(
@@ -445,6 +460,22 @@ def _route_meta_with_prepare(
                 1,
                 True,
             )
+    elif not defer_prepare and core.uses_prefill_smem_route_meta(
+        workspace, total_pairs, num_experts
+    ):
+        core._run_cutedsl_smem_route_meta(
+            topk_ids, topk_weights, num_experts, workspace, enable_pdl=False
+        )
+        _worklist_fc2_kernel[(max(1, prep_grid),)](
+            *prep_args,
+            workspace.offsets,
+            fc2_wl,
+            fc2_wc,
+            num_experts,
+            fc2_wl.shape[1],
+            fc2_bm,
+            block_e,
+        )
     else:
         block_n = 256
         if not defer_prepare:
@@ -656,7 +687,7 @@ def quantize_q0_route_prepare(
         q0_workspace.scale_dst_rows,
         q0_workspace.q_out,
         q0_workspace.scale_out.view(torch.float8_e4m3fn),
-        *prep_args[:4],
+        *prep_args[:5],
         q0_workspace.offsets,
         fc1_wl,
         fc1_wc,
@@ -674,9 +705,9 @@ def quantize_q0_route_prepare(
         enable_pdl,
         tokens,
         num_k_blocks,
-        prep_args[4],
         prep_args[5],
         prep_args[6],
+        prep_args[7],
         experts,
         block_e,
         not defer_prepare,

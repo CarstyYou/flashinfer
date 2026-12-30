@@ -361,6 +361,11 @@ class Sm12xMoETpLayer:
             token_map=bucket.meta.token_map if bucket.gather else None,
             worklist=bucket.fc1_work[0],
             workcount=bucket.fc1_work[1],
+            work_cnt=(
+                self._workspace.fc1_work_cnt
+                if not fc1.is_swapab(bucket.tile) and bucket.fc1_work[0] is None
+                else None
+            ),
             **self._activation,
         )
 

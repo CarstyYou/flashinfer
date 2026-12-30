@@ -239,6 +239,7 @@ class Nvfp4Fc2TpFusionWorkspace:
             self.epoch = torch.tensor(
                 [0, self.rank, 0, 0], dtype=torch.int32, device=device
             )
+            self.fc1_work_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
             torch.cuda.synchronize(device)
         except Exception as exception:
             error = f"{type(exception).__name__}: {exception}"
@@ -350,6 +351,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 "ready",
                 "completed",
                 "epoch",
+                "fc1_work_cnt",
                 "peer_ptrs",
                 "_comm_peer_ptrs",
                 "_local_ipc",
@@ -440,7 +442,13 @@ class Nvfp4Fc2TpFusionWorkspace:
     def mark_prepared(self, tokens, bm, offsets, worklist, workcount):
         self._prepared = self._receipt(tokens, bm, offsets, worklist, workcount)
         stream = torch.cuda.current_stream(self.device)
-        for t in (self.routed, self.completed, self.ready, self.epoch):
+        for t in (
+            self.routed,
+            self.completed,
+            self.ready,
+            self.epoch,
+            self.fc1_work_cnt,
+        ):
             t.record_stream(stream)
 
     def _arguments(self, weights, bucket, plan, shared, out):
@@ -563,7 +571,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 **activation,
             )
             work_cnt = (
-                torch.zeros((1,), dtype=torch.int32, device=self.device)
+                self.fc1_work_cnt
                 if not fc1.is_swapab(op.tile) and bucket.fc1_work[0] is None
                 else None
             )
@@ -650,6 +658,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 "ready",
                 "completed",
                 "epoch",
+                "fc1_work_cnt",
                 "peer_ptrs",
                 "_comm_peer_ptrs",
                 "_local_ipc",
