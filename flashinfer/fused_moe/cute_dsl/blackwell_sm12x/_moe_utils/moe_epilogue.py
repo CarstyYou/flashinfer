@@ -816,28 +816,45 @@ def smem_to_gmem_scatter_swap(
     tidx,
     n_store,
     evict_last: cutlass.Constexpr = False,
+    evict_last_policy=None,
 ):
     bm, bn = tile_mn
     f32 = cutlass.Float32
+    policy = evict_last_policy
+    if cutlass.const_expr(evict_last and evict_last_policy is None):
+        policy = create_l2_evict_last_policy()
     tS = thr_s2r.partition_S(sC)
     tC = thr_s2r.partition_S(cute.make_identity_tensor((bm, bn)))
     if tidx < n_store:
         for mi in cutlass.range_constexpr(cute.size(tS, mode=[1])):
             for ni in cutlass.range_constexpr(cute.size(tS, mode=[2])):
-                src = tS[None, mi, ni]
-                reg = cute.make_fragment_like(src)
-                cute.autovec_copy(src, reg)
                 coord = tC[0, mi, ni]
-                tok = sTok[coord[1]].to(cutlass.Int64)
-                w = sWt[coord[1]].to(f32)
-                col = n_base + coord[0]
-                base = tok * hidden.to(cutlass.Int64) + col.to(cutlass.Int64)
-                v0, v1 = w * reg[0].to(f32), w * reg[1].to(f32)
-                v2, v3 = w * reg[2].to(f32), w * reg[3].to(f32)
-                v4, v5 = w * reg[4].to(f32), w * reg[5].to(f32)
-                v6, v7 = w * reg[6].to(f32), w * reg[7].to(f32)
                 if coord[1] < m_valid:
-                    emit_scatter(gOut, base, v0, v1, v2, v3, v4, v5, v6, v7, evict_last)
+                    src = tS[None, mi, ni]
+                    reg = cute.make_fragment_like(src)
+                    cute.autovec_copy(src, reg)
+                    tok = sTok[coord[1]].to(cutlass.Int64)
+                    w = sWt[coord[1]].to(f32)
+                    col = n_base + coord[0]
+                    base = tok * hidden.to(cutlass.Int64) + col.to(cutlass.Int64)
+                    v0, v1 = w * reg[0].to(f32), w * reg[1].to(f32)
+                    v2, v3 = w * reg[2].to(f32), w * reg[3].to(f32)
+                    v4, v5 = w * reg[4].to(f32), w * reg[5].to(f32)
+                    v6, v7 = w * reg[6].to(f32), w * reg[7].to(f32)
+                    emit_scatter(
+                        gOut,
+                        base,
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                        v4,
+                        v5,
+                        v6,
+                        v7,
+                        evict_last=evict_last,
+                        policy=policy,
+                    )
 
 
 @cute.jit
@@ -860,9 +877,14 @@ def store_wg_scatter_swap(
     tidx,
     n_store,
     evict_last: cutlass.Constexpr = False,
+    evict_last_policy=None,
 ):
     bm, bn = tile_mn
+    assert bn <= mma_threads, (
+        f"stage_scatter_meta requires bn={bn} <= mma_threads={mma_threads}"
+    )
     i32 = cutlass.Int32
+    cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
     rmem_to_smem(convert_acc(acc, out_dtype), thr_r2s, sC)
     m_base = tile.m_offset + tile.n_block * bn
     m_valid = min(max(tile.m_boundary - m_base, i32(0)), i32(bn))
@@ -880,9 +902,9 @@ def store_wg_scatter_swap(
         m_valid,
         tidx,
         n_store,
-        evict_last,
+        evict_last=evict_last,
+        evict_last_policy=evict_last_policy,
     )
-    cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
 
 
 @cute.jit
