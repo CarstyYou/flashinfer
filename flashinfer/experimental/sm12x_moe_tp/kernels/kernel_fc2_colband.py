@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Column-band NVFP4 FC2 kernel and band state/pack helpers for SM120a."""
 
+import functools
 import inspect
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.cute.nvgpu.warp.mma as warp_mma
 from cutlass.cutlass_dsl import (
     Boolean,
     Int32,
@@ -25,21 +27,28 @@ from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils import (
 )
 from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.moe_epilogue import (
     EpiMethod,
+    WgScatterEpiConfig,
     convert_acc,
     emit_scatter,
     ptr_as_int64,
     rmem_to_smem,
     stage_scatter_meta,
 )
+from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.moe_kernel_builder import (
+    LoadABConfig,
+    MmaConfig,
+    Sm12xGemmConfig,
+)
+from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.sm12x_blockscaled_layout import (
+    Sm120SfConfigNvfp4,
+)
 from ....fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize import (
     copy_a_sfa,
     copy_b_sfb,
     make_a_sfa_partitions,
     make_b_sfb_partitions,
-    make_cfg,
     mma,
 )
-from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize import resolve_stage
 from ....utils import ceil_div
 from .comm.ipc_primitives import (
     add_completion,
@@ -47,6 +56,37 @@ from .comm.ipc_primitives import (
     rmem_to_gmem,
     st_release_sys_u32,
 )
+
+
+def make_cfg(tile, ab_stage, epi=EpiMethod.WG_SCATTER, enable_pdl=False):
+    fp4, f32, bf16, sf = (
+        cutlass.Float4E2M1FN,
+        cutlass.Float32,
+        cutlass.BFloat16,
+        cutlass.Float8E4M3FN,
+    )
+    assert tuple(tile) in ((128, 128, 128), (64, 128, 128), (32, 128, 128))
+    assert epi is EpiMethod.WG_SCATTER
+    return Sm12xGemmConfig(
+        MmaConfig(warp_mma.MmaMXF4NVF4Op(fp4, f32, sf), tile[:2], 8),
+        LoadABConfig(tile, ab_stage, fp4, fp4),
+        Sm120SfConfigNvfp4(sf),
+        WgScatterEpiConfig(bf16, 8 * 32),
+        ab_stage,
+        tile,
+        epi_bar_id=3,
+        union_smem=False,
+        reg_prod=40,
+        enable_pdl=enable_pdl,
+    )
+
+
+def resolve_stage(tile, epi: EpiMethod = EpiMethod.WG_SCATTER):
+    stage = Sm12xGemmConfig.max_ab_stage(
+        functools.partial(make_cfg, epi=epi), tuple(tile)
+    )
+    return 3 if tile[0] == 128 else stage
+
 
 _CREATE_L2_EVICT_LAST_POLICY = getattr(
     moe_epilogue, "create_l2_evict_last_policy", None

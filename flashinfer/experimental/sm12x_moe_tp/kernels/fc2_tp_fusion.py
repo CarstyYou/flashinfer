@@ -25,7 +25,6 @@ from ....fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize import (
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize import (
     CuteDslSm120GroupedNvfp4Fc2FinalizeOp,
     compiled_kernel as prod_fc2_compiled,
-    resolve_stage as fc2_resolve_stage,
 )
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import _overlaps
 from ....utils import ceil_div
@@ -37,6 +36,7 @@ from .kernel_fc2_colband import (
     get_compiled_prepare_colband,
     make_cfg as colband_make_cfg,
     make_colband_fc2_args,
+    resolve_stage as colband_resolve_stage,
 )
 from .kernel_fc2_tp_fusion import CuteDslSm120MoeNvfp4Fc2TpFusion, make_args, make_cfg
 from .comm import (
@@ -701,7 +701,7 @@ class Nvfp4Fc2TpFusionWorkspace:
                 args, op=op, grid_x=self.num_sms, sm_version=self.sm_version
             )
         else:
-            ab_stage = fc2_resolve_stage(tile, EpiMethod.WG_SCATTER)
+            ab_stage = colband_resolve_stage(tile, EpiMethod.WG_SCATTER)
             cfg = colband_make_cfg(
                 tile, ab_stage, EpiMethod.WG_SCATTER, enable_pdl=self.config.enable_pdl
             )
