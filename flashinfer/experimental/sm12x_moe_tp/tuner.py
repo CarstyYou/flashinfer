@@ -163,6 +163,7 @@ class _TpTuningProtocol:
                 outcomes = self._agree(error)
                 if any(outcomes):
                     layer._workspace._prepared = None
+                    layer._workspace._ce_prepared = None
                     sync_error = None
                     try:
                         torch.cuda.synchronize(layer.device)

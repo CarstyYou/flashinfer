@@ -1197,7 +1197,7 @@ def test_ce_ring_cuda_graph_replays_and_20call(group, output_layout):
         max_total_tokens=tokens,
         activation=SwiGLU(),
         output_layout=output_layout,
-        enable_pdl=False,
+        enable_pdl=True,
         plan=_ce_ring_plan(data.x.shape[1], 4),
     )
     with Sm12xMoETpLayer(group, cfg, weights) as layer:
@@ -1278,7 +1278,7 @@ def test_ce_ring_and_sm_push_coexistence(group, output_layout):
         max_total_tokens=large_t,
         activation=SwiGLU(),
         output_layout=output_layout,
-        enable_pdl=False,
+        enable_pdl=True,
     )
     with Sm12xMoETpLayer(group, cfg, weights) as layer:
         layer.warmup(small_t, with_shared=True)

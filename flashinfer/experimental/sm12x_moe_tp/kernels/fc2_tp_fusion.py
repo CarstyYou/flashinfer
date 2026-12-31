@@ -613,7 +613,6 @@ class Nvfp4Fc2TpFusionWorkspace:
             if self.hier_order is not None
             else tuple(range(self.world_size))
         )
-        ring_slots = 2 if self.world_size == 2 else 4
         max_shard_rows = ceil_div(self.max_num_tokens, self.world_size)
         max_chunk_bytes = max_shard_rows * self.hidden_size * 2
         cap_mib = 16 if self.world_size == 2 else (11 if self.world_size == 4 else 8)
@@ -622,9 +621,20 @@ class Nvfp4Fc2TpFusionWorkspace:
             full_bytes = self.max_num_tokens * self.hidden_size * 2
             slot_bytes = min(full_bytes, cap_slot_bytes)
             max_pieces = max(4, ceil_div(full_bytes, slot_bytes))
+            ring_slots = 2
         else:
             slot_bytes = min(max_chunk_bytes, cap_slot_bytes)
-            max_pieces = max(4, ceil_div(max_chunk_bytes, slot_bytes))
+            needed_pieces = ceil_div(max_chunk_bytes, slot_bytes)
+            max_pieces = max(4, needed_pieces)
+            ring_slots = (
+                2
+                if self.world_size == 2
+                else (
+                    max(4, needed_pieces + 1)
+                    if self.collective is TpCollective.ALL_REDUCE
+                    else 4
+                )
+            )
 
         self._ce_ring = make_pcie_ce_tp_comm(
             self.group,
@@ -738,7 +748,8 @@ class Nvfp4Fc2TpFusionWorkspace:
         self, offsets, tokens: int, bm: int, num_bands: int, shared_out, stream
     ):
         self.check_stream()
-        assert self._ce_ring is not None
+        if self._ce_ring is None:
+            raise RuntimeError("warmup CE ring plan before forward")
         shard_rows = ceil_div(tokens, self.world_size)
         t_pad = self.world_size * shard_rows
         width = self.hidden_size // num_bands
